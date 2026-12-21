@@ -110,7 +110,11 @@ export default defineNuxtConfig({
       functions: { maxDuration: 800, memory: 3009 },
       // Batch-scan autopilot safety net: every minute, restart any dealership whose scan stalled
       // (server cut off, crash) from its last checkpoint. Set CRON_SECRET in Vercel to lock it down.
-      config: { crons: [{ path: '/api/scanner/batches/tick', schedule: '* * * * *' }] } as any,
+      // AppSheet safety net: every hour, add any work order from the last 3 days that never reached the app.
+      config: { crons: [
+        { path: '/api/scanner/batches/tick', schedule: '* * * * *' },
+        { path: '/api/cron/appsheet-reconcile', schedule: '23 * * * *' },
+      ] } as any,
     },
   },
 

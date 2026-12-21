@@ -26,7 +26,7 @@
  *   - Body field: "table": "AppUsers"
  */
 
-import { connectToDatabase } from '../../utils/mongodb'
+import { connectToDatabase, dropCachedMongoClient, isTransientMongoError } from '../../utils/mongodb'
 import { ObjectId } from 'mongodb'
 import { REVERSE_TABLE_MAP, appSheetEdit } from '../../utils/appsheet'
 import { MAPPER_LOOKUP } from '../../utils/sync-mapper'
@@ -88,11 +88,17 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    // ── Process each row ──────────────────────────────────
+    // Retried as a whole when MongoDB is temporarily unwritable (primary switching, dropped connection).
+    // Every action here is safe to repeat: add = insert-or-update by _id, edit = update by _id, delete by _id.
+    // Before 2026-12-21 such errors were swallowed and AppSheet got "success" → work orders were lost.
+    const results: any[] = []
+    const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000]
+    for (let attempt = 0; ; attempt++) {
+    results.length = 0
+    try {
     const { db } = await connectToDatabase()
     const collection = db.collection(collectionName)
-
-    // ── Process each row ──────────────────────────────────
-    const results: any[] = []
 
     for (const row of rows) {
       const rowId = row._id || row.id || ''
@@ -128,6 +134,13 @@ export default defineEventHandler(async (event) => {
               results.push({ success: true, action: 'added', id: filterId.toString() })
             }
           } catch (e: any) {
+            if (isTransientMongoError(e)) throw e
+            if (e?.code === 11000) {
+              // Inserted a moment ago by someone else (hourly AppSheet safety net, a parallel webhook) → update it
+              await collection.updateOne({ _id: filterId }, { $set: { ...mongoDoc, updatedAt: new Date() } })
+              results.push({ success: true, action: 'updated-existing', id: filterId.toString() })
+              break
+            }
             console.error('[Webhook] Error during add:', e)
             results.push({ success: false, action: 'added', error: e.message })
           }
@@ -271,6 +284,15 @@ export default defineEventHandler(async (event) => {
           results.push({ success: false, error: `Unknown action: ${action}` })
       }
     }
+    break
+    }
+    catch (e: any) {
+      if (!isTransientMongoError(e) || attempt >= RETRY_DELAYS_MS.length) throw e
+      console.warn(`[Webhook] ${table}/${action}: temporary MongoDB error (${e?.message}) — retry ${attempt + 1}/${RETRY_DELAYS_MS.length}`)
+      if (attempt >= 1) dropCachedMongoClient() // second failure: reconnect from scratch
+      await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[attempt]))
+    }
+    }
 
     // ── Emit real-time events for all successful operations ──
     for (const r of results) {
@@ -301,9 +323,17 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    // A row that could not be saved must not be reported as a success: AppSheet would mark the run
+    // "Complete" and the record would silently never reach the app. 500 shows up as a failed run.
+    const failed = results.filter(r => r && r.success === false)
+    if (failed.length) {
+      console.error(`[Webhook] ${table}/${action}: ${failed.length} of ${results.length} row(s) NOT saved:`, JSON.stringify(failed).slice(0, 500))
+      setResponseStatus(event, 500)
+    }
+
     // Return single result if only one row, array if multiple
     return {
-      success: true,
+      success: failed.length === 0,
       processed: results.length,
       results: results.length === 1 ? results[0] : results,
     }

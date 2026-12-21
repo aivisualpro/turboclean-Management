@@ -142,3 +142,47 @@ export async function connectToDatabase() {
 
   return { db, client: resolvedClient }
 }
+
+/**
+ * MongoDB errors that are temporary: the cluster is switching its primary (Atlas maintenance,
+ * auto-scaling, an election), a connection dropped, or no server could be picked in time.
+ * Retrying the same write a few seconds later normally succeeds.
+ *
+ * Seen in production 2026-12-09 and 2026-12-14: AppSheet webhook inserts failed with
+ * "not primary and secondaryOk=false" for over an hour and 43 work orders were lost.
+ */
+const TRANSIENT_MONGO_CODES = new Set([
+  6, // HostUnreachable
+  7, // HostNotFound
+  89, // NetworkTimeout
+  91, // ShutdownInProgress
+  189, // PrimarySteppedDown
+  262, // ExceededTimeLimit
+  9001, // SocketException
+  10107, // NotWritablePrimary
+  11600, // InterruptedAtShutdown
+  11602, // InterruptedDueToReplStateChange
+  13435, // NotPrimaryNoSecondaryOk
+  13436, // NotPrimaryOrSecondary
+])
+
+export function isTransientMongoError(e: any): boolean {
+  if (!e) return false
+  if (typeof e.hasErrorLabel === 'function' && (e.hasErrorLabel('RetryableWriteError') || e.hasErrorLabel('TransientTransactionError'))) return true
+  if (TRANSIENT_MONGO_CODES.has(Number(e.code))) return true
+  const name = String(e.name || '')
+  if (/MongoNetwork|MongoServerSelection|MongoNotConnected|PoolCleared|MongoTopologyClosed/.test(name)) return true
+  return /not primary|not master|node is recovering|primary stepped down|connection .* closed|server selection timed out/i.test(String(e.message || ''))
+}
+
+/**
+ * Forget the cached client so the next connectToDatabase() opens a fresh one that re-discovers the
+ * cluster (a long-lived serverless instance can keep a stale view of which node is primary).
+ * The old client is closed a minute later, so requests still using it can finish.
+ */
+export function dropCachedMongoClient() {
+  const old = globalThis._mongoClientPromise
+  if (!old) return
+  globalThis._mongoClientPromise = undefined
+  setTimeout(() => { old.then(c => c.close()).catch(() => {}) }, 60_000).unref?.()
+}

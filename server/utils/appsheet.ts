@@ -34,6 +34,32 @@ interface AppSheetRequest {
 
 const DEFAULT_PROPERTIES = { Locale: 'en-US', Timezone: 'UTC' }
 
+/**
+ * Reads ("Find") run as this AppSheet user.
+ *
+ * Why: the AppSheet tables Dealers, DealerServices and WorkOrders have security filters like
+ * IN([dealer], SPLIT(LOOKUP(USEREMAIL(), "AppUsers", "email", "registerDealers"), " , ")).
+ * An API call without RunAsUserEmail has no matching AppUsers row, so AppSheet silently returns []
+ * (found 2026-12-21: the "Missing records" check read 0 work orders and said "All there").
+ * Must be an AppUsers row whose registerDealers lists every dealer (an Admin).
+ * Writes (Add/Edit/Delete) are left as they were.
+ */
+export const APPSHEET_RUN_AS_EMAIL = (process.env.APPSHEET_RUN_AS_EMAIL || 'slabnetapp@gmail.com').trim()
+
+/**
+ * AppSheet only honours a Selector inside Properties (a top-level "Selector" is ignored and the whole
+ * table comes back). Reads also get RunAsUserEmail (see above) unless the caller set one.
+ */
+export function normalizePayload(payload: AppSheetRequest): AppSheetRequest {
+  // Add / Edit / Delete without a Selector go out exactly as before
+  if (payload.Action !== 'Find' && !payload.Selector) return payload
+  const { Selector, ...rest } = payload
+  const Properties: Record<string, any> = { ...DEFAULT_PROPERTIES, ...(payload.Properties || {}) }
+  if (Selector && !Properties.Selector) Properties.Selector = Selector
+  if (payload.Action === 'Find' && !Properties.RunAsUserEmail && APPSHEET_RUN_AS_EMAIL) Properties.RunAsUserEmail = APPSHEET_RUN_AS_EMAIL
+  return { ...rest, Properties }
+}
+
 export interface AppSheetCallOptions {
   maxRetries?: number
   timeoutMs?: number
@@ -72,7 +98,7 @@ export async function callAppSheetDetailed(
           'Content-Type': 'application/json',
           'ApplicationAccessKey': APPSHEET_ACCESS_KEY,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(normalizePayload(payload)),
         signal: AbortSignal.timeout(timeoutMs),
       })
 

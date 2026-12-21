@@ -69,20 +69,31 @@ function dayKey(v: any): string {
 }
 const usDate = (d: Date) => `${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')}/${d.getUTCFullYear()}`
 
-/** Default fetcher: AppSheet API v2 Find. WorkOrders uses a date Selector so we don't pull all ~43k rows. */
+/**
+ * Default fetcher: AppSheet API v2 Find (run as APPSHEET_RUN_AS_EMAIL — see utils/appsheet.ts; without it
+ * the security-filtered tables come back empty). WorkOrders uses a date Selector (inside Properties, the
+ * only place AppSheet honours it) so we don't pull all ~48k rows; dates are re-checked here either way.
+ */
 export const fetchFromAppSheet: AppSheetRowFetcher = async (table, since) => {
   const base = { Action: 'Find' as const, Properties: { Locale: 'en-US', Timezone: 'UTC' }, Rows: [] }
+  let rows: any[] | null = null
   if (table === 'WorkOrders') {
-    const res = await callAppSheetDetailed(table, { ...base, Selector: `Filter(WorkOrders, DATE([date]) >= DATE("${usDate(since)}"))` }, { maxRetries: 2, timeoutMs: 120_000 })
-    const rows = res.ok ? extractAppSheetRows(res.data) : null
-    if (rows) return rows
+    const res = await callAppSheetDetailed(table, { ...base, Properties: { ...base.Properties, Selector: `Filter(WorkOrders, [date] >= DATE("${usDate(since)}"))` } }, { maxRetries: 2, timeoutMs: 120_000 })
+    rows = res.ok ? extractAppSheetRows(res.data) : null
     // Selector rejected (column type / syntax) → read everything and filter here
-    console.warn(`[MissingSync] WorkOrders selector failed (${res.error || 'unexpected response'}), reading the whole table instead`)
+    if (!rows) console.warn(`[MissingSync] WorkOrders selector failed (${res.error || 'unexpected response'}), reading the whole table instead`)
   }
-  const res = await callAppSheetDetailed(table, base, { maxRetries: 2, timeoutMs: table === 'WorkOrders' ? 300_000 : 120_000 })
-  if (!res.ok) throw new Error(`AppSheet ${table}: ${res.error || 'request failed'}`)
-  const rows = extractAppSheetRows(res.data)
-  if (!rows) throw new Error(`AppSheet ${table}: unexpected response`)
+  if (!rows) {
+    const res = await callAppSheetDetailed(table, base, { maxRetries: 2, timeoutMs: table === 'WorkOrders' ? 300_000 : 120_000 })
+    if (!res.ok) throw new Error(`AppSheet ${table}: ${res.error || 'request failed'}`)
+    rows = extractAppSheetRows(res.data)
+    if (!rows) throw new Error(`AppSheet ${table}: unexpected response`)
+  }
+  // These tables are never empty. Zero rows means AppSheet hid them (security filter) — say so
+  // instead of reporting "All there".
+  if (!rows.length && (table === 'Dealers' || table === 'Services' || table === 'AppUsers')) {
+    throw new Error(`AppSheet returned no ${table} rows — it is probably hiding them. APPSHEET_RUN_AS_EMAIL must be an AppUsers admin that has every dealer.`)
+  }
   if (table !== 'WorkOrders') return rows
   const from = dayKey(since)
   return rows.filter((r) => { const k = dayKey(r?.date); return !k || k >= from })

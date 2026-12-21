@@ -56,6 +56,12 @@ export default defineEventHandler(async (event) => {
 
       const collection = db.collection(collectionName)
 
+      if (mode === 'replace' && appSheetRows.length === 0 && (await collection.countDocuments({}, { limit: 1 })) > 0) {
+        // Never wipe the app's data because AppSheet answered with nothing (security filter, outage, wrong user)
+        results[tableName] = { pulled: 0, status: 'skipped – AppSheet returned 0 rows, existing data kept' }
+        continue
+      }
+
       if (mode === 'replace') {
         // For Dealers: snapshot tax fields before replace so we can restore them
         let taxSnapshot: Map<string, { isTaxApplied?: boolean; taxPercentage?: number }> | null = null
