@@ -104,8 +104,9 @@ export default defineNuxtConfig({
   nitro: {
     // Vercel: the Inventory Scanner runs a whole scan inside one request (Pro plan maximum = 800 s,
     // needs Fluid compute). Normal requests are unaffected — they still finish in milliseconds.
-    // memory 3009 MB: the headless Chromium that scans dealer sites (2–3 tabs at once in a batch)
-    // dies with "Browser connection is closed" when it runs out of the default 1–2 GB.
+    // memory only counts WITHOUT Fluid compute. With Fluid (needed for 800 s) Vercel ignores it: the size is
+    // Project → Settings → Functions (Standard 2 GB, Performance 4 GB). The crawler adapts to it — one crawl
+    // at a time per server below 3.5 GB (reserveCrawl in scanner-session.ts).
     vercel: {
       functions: { maxDuration: 800, memory: 3009 },
       // Batch-scan autopilot safety net: every minute, restart any dealership whose scan stalled

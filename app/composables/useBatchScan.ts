@@ -160,6 +160,14 @@ export function useBatchScan() {
     absorb(r.batch, live.value)
     watchBatch()
   }
+  /** Retry every failed dealership in one go. */
+  async function requeueFailed() {
+    if (!batch.value) return
+    const r = await $fetch<{ batch: Batch }>(`/api/scanner/batches/${batch.value.id}/requeue`, { method: 'POST', body: { failed: true } })
+    absorb(r.batch, live.value)
+    driving.value = !r.batch.finished
+    watchBatch()
+  }
   /** Stop watching (the batch itself keeps running on the server). */
   function dispose() { unwatch() }
 
@@ -179,5 +187,5 @@ export function useBatchScan() {
   }
 
   onBeforeUnmount(() => { unwatch(); if (import.meta.client) { window.removeEventListener('online', onOnline); document.removeEventListener('visibilitychange', onVisible) } })
-  return { batch, live, driving, concurrency, error, offlineFor, feed, watchBatch, unwatch, create, load, list, drive, pause, cancel, requeue, resumeStopped, whenFinished, dispose, emailDealers, loadEmailContext, send }
+  return { batch, live, driving, concurrency, error, offlineFor, feed, watchBatch, unwatch, create, load, list, drive, pause, cancel, requeue, requeueFailed, resumeStopped, whenFinished, dispose, emailDealers, loadEmailContext, send }
 }

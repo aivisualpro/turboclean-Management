@@ -24,12 +24,26 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 
-type Pending = { resolve: (v: any) => void, reject: (e: Error) => void, method: string, timer: NodeJS.Timeout }
+type Pending = { resolve: (v: any) => void, reject: (e: Error) => void, method: string, timer: NodeJS.Timeout, sessionId?: string }
+
+/**
+ * The browser (or this tab's page process) died under us. EVERY way that can surface — a call in flight,
+ * the next call, a crashed page — is this one error, so the crawler never mistakes a crash for
+ * "the dealer's page could not be opened" (that mix-up used to fail whole batches without a retry).
+ */
+export class BrowserGoneError extends Error {
+  readonly browserGone = true
+  constructor(reason = '') { super(`Browser connection is closed${reason ? ` (${reason})` : ''}`); this.name = 'BrowserGoneError' }
+}
+export const isBrowserGone = (e: any) => !!e?.browserGone || /connection is closed|Target closed|Session closed|Session with given id not found|target crashed|Inspected target navigated or closed|browser (has )?disconnected|No target with given id/i.test(String(e?.message || e || ''))
 
 export class CdpConnection extends EventEmitter {
   private seq = 0
   private pending = new Map<number, Pending>()
   closed = false
+  /** Why the browser went away (exit code / signal) — shown in the crawl log. */
+  closedReason = ''
+  private deadSessions = new Set<string>()
   constructor(private writeRaw: (msg: string) => void) { super(); this.setMaxListeners(100) }
 
   /** Feed one raw JSON message from the transport. */
@@ -46,20 +60,29 @@ export class CdpConnection extends EventEmitter {
       return
     }
     if (msg.method) {
+      // One page's process crashed (the browser itself is still up): its calls would otherwise hang until they time out.
+      if (msg.method === 'Inspector.targetCrashed' && msg.sessionId) this.failSession(msg.sessionId, 'the page crashed')
       this.emit('event', msg)
       this.emit(msg.sessionId ? `${msg.sessionId}:${msg.method}` : msg.method, msg.params, msg.sessionId)
     }
   }
 
   send<T = any>(method: string, params: Record<string, any> = {}, sessionId?: string, timeoutMs = 30_000): Promise<T> {
-    if (this.closed) return Promise.reject(new Error('Browser connection is closed'))
+    if (this.closed || (sessionId && this.deadSessions.has(sessionId))) return Promise.reject(new BrowserGoneError(this.closedReason))
     const id = ++this.seq
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)) }, timeoutMs)
-      this.pending.set(id, { resolve, reject, method, timer })
+      this.pending.set(id, { resolve, reject, method, timer, sessionId })
       try { this.writeRaw(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })) }
       catch (e: any) { clearTimeout(timer); this.pending.delete(id); reject(e) }
     })
+  }
+
+  isDead(sessionId?: string) { return this.closed || (!!sessionId && this.deadSessions.has(sessionId)) }
+
+  private failSession(sessionId: string, reason: string) {
+    this.deadSessions.add(sessionId)
+    for (const [id, p] of this.pending) if (p.sessionId === sessionId) { clearTimeout(p.timer); this.pending.delete(id); p.reject(new BrowserGoneError(reason)) }
   }
 
   /** Resolve on the next matching event (or reject on timeout). */
@@ -75,7 +98,8 @@ export class CdpConnection extends EventEmitter {
   dispose(reason = 'closed') {
     if (this.closed) return
     this.closed = true
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error(`Browser ${reason}`)) }
+    this.closedReason = reason === 'closed' ? '' : reason
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new BrowserGoneError(this.closedReason)) }
     this.pending.clear()
     this.emit('disconnected', reason)
   }
@@ -147,8 +171,13 @@ export function scannerProxy() {
   } catch { console.warn('[Scanner] SCANNER_PROXY is not a valid URL — ignored'); return null }
 }
 
-/** Launch local Chrome over a pipe, or connect to SCANNER_BROWSER_WS. `proxy: false` = never through SCANNER_PROXY (PDF printing). */
-export async function openBrowser(opts: { proxy?: boolean } = {}): Promise<BrowserHandle> {
+/**
+ * Launch local Chrome over a pipe, or connect to SCANNER_BROWSER_WS.
+ * `proxy: false` = never through SCANNER_PROXY (PDF printing).
+ * `isolatePages` = each page in its own process. The serverless Chromium normally runs everything in ONE
+ * process, where a page that crashes always takes the browser with it; used after a repeated crash.
+ */
+export async function openBrowser(opts: { proxy?: boolean, isolatePages?: boolean } = {}): Promise<BrowserHandle> {
   const ws = process.env.SCANNER_BROWSER_WS
   if (ws) return connectRemote(ws)
   const proxy = opts.proxy === false ? null : scannerProxy()
@@ -162,7 +191,7 @@ export async function openBrowser(opts: { proxy?: boolean } = {}): Promise<Brows
     catch (e: any) { throw createError({ statusCode: 500, statusMessage: 'Could not prepare the browser', message: `Could not prepare the serverless browser: ${e?.message}` }) }
     binary = sl.binary
     args = [
-      ...sl.args,
+      ...sl.args.filter(a => !opts.isolatePages || a !== '--single-process'),
       // Serverless functions (Vercel / Lambda) have no /dev/shm — Chromium must use /tmp for shared memory.
       '--disable-dev-shm-usage',
       '--disable-gpu',
@@ -222,7 +251,7 @@ export async function openBrowser(opts: { proxy?: boolean } = {}): Promise<Brows
     }
   })
   const cleanup = () => { try { rmSync(profile, { recursive: true, force: true }) } catch {} }
-  child.on('exit', (code) => { conn.dispose(code ? `exited (${code})` : 'closed'); cleanup() })
+  child.on('exit', (code, signal) => { conn.dispose(signal ? `${signal}${signal === 'SIGKILL' ? ' — most likely out of memory' : ''}` : code ? `exit code ${code}` : 'closed'); cleanup() })
   child.on('error', (e) => { conn.dispose(`failed to start: ${e.message}`) })
   try { await conn.send('Browser.getVersion', {}, undefined, 20_000) }
   catch (e: any) {

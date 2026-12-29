@@ -193,13 +193,24 @@ export async function requeueItem(db: Db, batchId: string, dealershipId: string,
   const item = ((current?.items || []) as BatchItem[]).find(i => i.dealershipId === dealershipId)
   // A paused / interrupted scan picks up where it left off (also a crash, when asked); a failed one starts clean.
   const resumeFrom = item && (item.status === 'stopped' || opts.resume) && item.scanId ? item.scanId : null
-  const patch: Partial<BatchItem> = { status: 'queued', scanId: null, auditId: null, summary: null, error: null, claimedAt: null, finishedAt: null, email: null, resumeFrom }
+  const patch: Partial<BatchItem> = { status: 'queued', scanId: null, auditId: null, summary: null, error: null, claimedAt: null, finishedAt: null, email: null, resumeFrom, attempts: 0 }
   if (clean.length) patch.urls = clean
   await updateBatchItem(db, batchId, dealershipId, patch)
   await db.collection(BATCHES_COLLECTION).updateOne({ _id: oid(batchId) }, { $set: { status: 'running', paused: false } })
   const b = await db.collection(BATCHES_COLLECTION).findOne({ _id: oid(batchId) }, { projection: { mode: 1 } })
   if (b?.mode === 'server') return (await advanceBatch(db, batchId)) || getBatch(db, batchId)
   return getBatch(db, batchId)
+}
+
+/** Retry every failed dealership of a batch at once. Pages that were already read are not read again. */
+export async function requeueFailed(db: Db, batchId: string) {
+  const b = await db.collection(BATCHES_COLLECTION).findOne({ _id: oid(batchId) })
+  if (!b) throw createError({ statusCode: 404, statusMessage: 'Batch not found' })
+  for (const i of (b.items as BatchItem[]).filter(i => i.status === 'failed'))
+    // (a failed item WITH numbers is a crawl whose reading was unreliable — that one starts clean)
+    await updateBatchItem(db, batchId, i.dealershipId, { status: 'queued', scanId: null, auditId: null, summary: null, error: null, claimedAt: null, finishedAt: null, email: null, attempts: 0, resumeFrom: i.summary ? null : i.scanId })
+  await db.collection(BATCHES_COLLECTION).updateOne({ _id: b._id }, { $set: { status: 'running', paused: false } })
+  return (b.mode === 'server' && await advanceBatch(db, batchId)) || getBatch(db, batchId)
 }
 
 /** Stop: queued items are cancelled; running scans are asked to stop (they keep what they found). */
@@ -315,12 +326,15 @@ export async function sendBatchEmails(db: Db, id: string, assignments: SendAssig
 
 // ───────────────────────── Autopilot (server-run) ─────────────────────────
 const MAX_ATTEMPTS = 4
-const CRASH_RE = /connection is closed|target closed|session closed|crashed|disconnected|cut off|did not respond|timed out/i
+const CRASH_RE = /connection is closed|target closed|session closed|crashed|disconnected|cut off|did not respond|timed out|did not start|could not prepare/i
 /** An item the server lost (crash / cut off) that autopilot should pick up again. */
 /** Partly blocked by the dealer's bot protection — retried later from the blocked page (cool-down grows each attempt). */
 export const isBlocked = (i: BatchItem) => i.status === 'stopped' && /blocked by the dealer/i.test(i.error || '')
 const blockCooldownMs = (i: BatchItem) => [3, 8, 20, 45][Math.min(3, Math.max(0, (i.attempts || 1) - 1))]! * 60_000
-const isCrashed = (i: BatchItem) => (isBlocked(i) || (i.status === 'stopped' && /cut off/i.test(i.error || '')) || (i.status === 'failed' && CRASH_RE.test(i.error || '') && !/gave up/i.test(i.error || '')))
+/** Some scan pages were not read to the end (browser crash, no answer, time limit) — the retry reads only those. */
+const isIncomplete = (i: BatchItem) => (i.status === 'stopped' || i.status === 'failed') && /^incomplete/i.test(i.error || '')
+const incompleteCooldownMs = (i: BatchItem) => [0, 1, 5][Math.min(2, Math.max(0, (i.attempts || 1) - 1))]! * 60_000
+const isCrashed = (i: BatchItem) => (isBlocked(i) || isIncomplete(i) || (i.status === 'stopped' && /cut off/i.test(i.error || '')) || (i.status === 'failed' && CRASH_RE.test(i.error || '') && !/gave up/i.test(i.error || '')))
 /** Anything left for autopilot to do in this batch? */
 export const needsWork = (items: BatchItem[]) => items.some(i => i.status === 'queued' || i.status === 'running' || (isCrashed(i) && (i.attempts || 0) < MAX_ATTEMPTS))
 const secret = () => process.env.CRON_SECRET || process.env.SCANNER_INTERNAL_SECRET || process.env.NUXT_SESSION_PASSWORD || process.env.MONGODB_URI || 'zrz-scanner'
@@ -350,6 +364,11 @@ async function launchItem(db: Db, batchId: string, dealershipId: string, origin:
   const t = setTimeout(() => ctrl.abort(), 20_000)
   try {
     const r = await fetch(`${origin}/api/scanner/batches/${batchId}/run-item`, { method: 'POST', signal: ctrl.signal, headers: { 'content-type': 'application/json', 'x-zrz-internal': internalToken(batchId) }, body: JSON.stringify({ dealershipId }) })
+    if (r.status === 409) {
+      // That server is still busy with another crawl: wait for it (not a failed try) and go one at a time for a while.
+      await db.collection(BATCHES_COLLECTION).updateOne({ _id: oid(batchId), 'items.dealershipId': dealershipId }, { $set: { 'items.$.status': 'queued', 'items.$.claimedAt': null, soloUntil: new Date(Date.now() + 60_000).toISOString() }, $inc: { 'items.$.attempts': -1 } })
+      return false
+    }
     if (!r.ok) throw new Error(`run-item answered ${r.status}`)
   }
   catch (e: any) {
@@ -389,6 +408,8 @@ export async function advanceBatch(db: Db, id: string, origin?: string | null) {
       for (const i of b.items as BatchItem[]) {
         if (!isCrashed(i)) continue
         if (isBlocked(i) && (i.attempts || 0) < MAX_ATTEMPTS && i.finishedAt && now - new Date(i.finishedAt).getTime() < blockCooldownMs(i)) continue
+        if (isIncomplete(i) && (i.attempts || 0) < MAX_ATTEMPTS && i.finishedAt && now - new Date(i.finishedAt).getTime() < incompleteCooldownMs(i)) continue
+        if ((i.attempts || 0) >= MAX_ATTEMPTS && isIncomplete(i)) { await updateBatchItem(db, id, i.dealershipId, { error: `Gave up after ${i.attempts} tries — ${i.error}` }); continue }
         if ((i.attempts || 0) >= MAX_ATTEMPTS && isBlocked(i)) { await updateBatchItem(db, id, i.dealershipId, { error: `Partial — the dealer's site kept refusing some result pages after ${i.attempts} tries (what was reachable is saved). Retry later or run it once more.` }); continue }
         if ((i.attempts || 0) >= MAX_ATTEMPTS) { if (i.status === 'stopped') await updateBatchItem(db, id, i.dealershipId, { status: 'failed', error: `Gave up after ${i.attempts} attempts — ${i.error}` }); continue }
         await updateBatchItem(db, id, i.dealershipId, { status: 'queued', claimedAt: null, resumeFrom: i.scanId || i.resumeFrom || null, scanId: null, error: null })
@@ -398,11 +419,12 @@ export async function advanceBatch(db: Db, id: string, origin?: string | null) {
     if (b.paused) return serializeBatch(b)
     // 3. Fill the free slots.
     const running = (b.items as BatchItem[]).filter(i => i.status === 'running').length
-    const slots = Math.max(0, (b.concurrency || 2) - running)
+    const limit = b.soloUntil && Date.parse(b.soloUntil) > now ? 1 : (b.concurrency || 2)
+    const slots = Math.max(0, limit - running)
     for (let k = 0; k < slots; k++) {
       const { item } = await claimNext(db, id)
       if (!item) break
-      await launchItem(db, id, item.dealershipId, origin || b.origin || null)
+      if ((await launchItem(db, id, item.dealershipId, origin || b.origin || null)) === false) break
     }
     const after = await col.findOne({ _id: b._id })
     const items2 = (after?.items || []) as BatchItem[]
@@ -414,7 +436,15 @@ export async function advanceBatch(db: Db, id: string, origin?: string | null) {
 }
 
 /** Scan one claimed dealership to the end (resuming its last scan when there is one), then move the batch on. */
-export async function runBatchItem(db: Db, batchId: string, dealershipId: string) {
+export async function runBatchItem(db: Db, batchId: string, dealershipId: string, release?: () => void) {
+  try { await crawlItem(db, batchId, dealershipId) }
+  finally {
+    // Room on this server first, then the next dealership.
+    release?.()
+    await advanceBatch(db, batchId).catch(() => {})
+  }
+}
+async function crawlItem(db: Db, batchId: string, dealershipId: string) {
   const b = await db.collection(BATCHES_COLLECTION).findOne({ _id: oid(batchId) })
   if (!b) return
   const item = (b.items as BatchItem[]).find(i => i.dealershipId === dealershipId)
@@ -429,9 +459,6 @@ export async function runBatchItem(db: Db, batchId: string, dealershipId: string
   }
   catch (e: any) {
     await updateBatchItem(db, batchId, dealershipId, { status: 'failed', error: String(e?.message || e?.statusMessage || e).slice(0, 300) })
-  }
-  finally {
-    await advanceBatch(db, batchId).catch(() => {})
   }
 }
 

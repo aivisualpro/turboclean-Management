@@ -1,11 +1,12 @@
 import { timingSafeEqual } from 'node:crypto'
 import { getCrmDb, str } from '../../../../utils/crm'
 import { internalToken, keepAlive, runBatchItem } from '../../../../utils/scanner-batch'
+import { reserveCrawl } from '../../../../utils/scanner-session'
 
 /**
  * POST /api/scanner/batches/:id/run-item { dealershipId } — INTERNAL (signed by advanceBatch).
- * Answers at once and keeps scanning in this invocation (waitUntil), so every dealership gets its
- * own server, memory and time budget.
+ * Answers at once and keeps scanning in this invocation (waitUntil) with its own browser and time budget.
+ * 409 = this server instance has no room for another crawl right now; the batch tries again shortly.
  */
 export default defineEventHandler(async (event) => {
   const id = getRouterParam(event, 'id')!
@@ -14,7 +15,10 @@ export default defineEventHandler(async (event) => {
   if (got.length !== want.length || !timingSafeEqual(got, want)) throw createError({ statusCode: 403, statusMessage: 'Forbidden' })
   const body = (await readBody(event)) || {}
   const db = await getCrmDb()
-  keepAlive(runBatchItem(db, id, str(body.dealershipId, 40)).catch(() => {}), event)
+  const dealershipId = str(body.dealershipId, 40)
+  const release = reserveCrawl(`${id}:${dealershipId}`)
+  if (!release) throw createError({ statusCode: 409, statusMessage: 'This server is busy with another crawl' })
+  keepAlive(runBatchItem(db, id, dealershipId, release).catch(() => {}), event)
   setResponseStatus(event, 202)
   return { started: true }
 })

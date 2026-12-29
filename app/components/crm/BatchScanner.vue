@@ -116,6 +116,8 @@ async function start() {
 const t0 = ref(Date.now())
 const elapsed = ref(0)
 let clock: ReturnType<typeof setInterval> | null = null
+/** Time since the batch started — stands still once it is finished. */
+function tick() { const b = batch.value; const end = b?.finished && b.finishedAt ? new Date(b.finishedAt).getTime() : Date.now(); elapsed.value = Math.max(0, Math.round((end - t0.value) / 1000)) }
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 const items = computed<BatchItem[]>(() => batch.value?.items || [])
 const activeItems = computed(() => items.value.filter(i => i.status === 'running'))
@@ -180,6 +182,14 @@ async function resume() { bs.drive() }
 const cancelAsk = ref(false)
 async function cancelAll() { cancelAsk.value = false; await bs.cancel(); toast('Cancelled the rest', { description: 'Running scans stop and keep what they found. Everything scanned so far is saved.' }) }
 async function retry(i: BatchItem) { await bs.requeue(i.dealershipId); toast(`${i.name} queued again`) }
+const retryingAll = ref(false)
+async function retryFailed() {
+  const n = batch.value?.counts.failed || 0
+  retryingAll.value = true
+  try { await bs.requeueFailed(); toast(`${n} failed dealership${n === 1 ? '' : 's'} queued again`, { description: 'Pages that were already read are not read again.' }) }
+  catch (e: any) { toast.error(e?.data?.statusMessage || 'Could not retry the failed dealerships') }
+  finally { retryingAll.value = false }
+}
 
 // ─── Email step ───
 interface Row { dealershipId: string, name: string, include: boolean, templateId: string, contactId: string | null, mode: 'now' | 'queue', allowDuplicate: boolean }
@@ -283,7 +293,7 @@ watch(open, async (v) => {
     step.value = 'scan'
     bs.watchBatch()
     if (clock) clearInterval(clock)
-    clock = setInterval(() => { elapsed.value = Math.round((Date.now() - t0.value) / 1000) }, 1000)
+    clock = setInterval(() => { tick() }, 1000)
     return
   }
   step.value = 'setup'
@@ -303,7 +313,7 @@ watch(open, async (v) => {
   }
   else buildSetup()
   if (clock) clearInterval(clock)
-  clock = setInterval(() => { elapsed.value = Math.round((Date.now() - t0.value) / 1000) }, 1000)
+  clock = setInterval(() => { tick() }, 1000)
 }, { immediate: true })
 onBeforeUnmount(() => { if (clock) clearInterval(clock) })
 function closeDialog() {
@@ -401,6 +411,7 @@ const ago = (iso?: string | null) => { try { return iso ? formatDistanceToNow(ne
                 <Button v-if="driving" size="sm" variant="outline" class="h-7 gap-1.5 text-xs bg-transparent border-white/15 text-zinc-100 hover:bg-white/10" @click="pause"><Pause class="size-3.5" /> Pause</Button>
                 <Button v-else-if="!batch.finished" size="sm" class="h-7 gap-1.5 text-xs bg-emerald-500 hover:bg-emerald-400 text-black" @click="resume"><Play class="size-3.5" /> Resume</Button>
                 <Button v-if="!batch.finished" size="sm" variant="ghost" class="h-7 gap-1.5 text-xs text-zinc-400 hover:text-rose-300 hover:bg-rose-500/10" @click="cancelAsk = true"><Square class="size-3 fill-current" /> Cancel rest</Button>
+                <Button v-if="batch.counts.failed" size="sm" variant="outline" class="h-7 gap-1.5 text-xs bg-transparent border-rose-400/40 text-rose-200 hover:bg-rose-500/10" :disabled="retryingAll" @click="retryFailed"><RotateCcw class="size-3.5" :class="retryingAll && 'animate-spin'" /> Retry {{ batch.counts.failed }} failed</Button>
                 <Button size="sm" class="h-7 gap-1.5 text-xs" :class="batch.finished ? 'bg-white text-black hover:bg-zinc-200' : 'bg-white/10 text-white hover:bg-white/20'" :disabled="!doneItems.length" @click="goEmail"><Mail class="size-3.5" /> Emails <span v-if="doneItems.length" class="rounded-full bg-black/20 px-1.5 text-[10px] tabular-nums">{{ doneItems.length }}</span></Button>
               </div>
             </div>

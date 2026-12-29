@@ -17,11 +17,13 @@
  * Time budget: Vercel Pro allows up to 800 s per request. Collection stops at ~55% of the budget and
  * photo checks at ~88%, so there is always time left to classify and save what was found.
  */
+import { statfs } from 'node:fs/promises'
+import { freemem, tmpdir, totalmem } from 'node:os'
 import process from 'node:process'
 import type { Db } from 'mongodb'
 import type { SessionActor } from './crm'
 import { CRM_COLLECTIONS, str } from './crm'
-import { isServerless, openBrowser, SCANNER_VIEWPORT, scannerProxy } from './scanner-cdp'
+import { BrowserGoneError, isBrowserGone, isServerless, openBrowser, SCANNER_VIEWPORT, scannerProxy } from './scanner-cdp'
 import type { BrowserHandle, CdpConnection } from './scanner-cdp'
 import { ANALYZE_FN_JS, EXTRACT_JS, FIND_NEXT_JS, HOTSPOTS_JS, NAV_LINKS_JS, SCANNER_BOOTSTRAP_JS, SCROLL_STEP_JS, extractWith } from './scanner-page'
 import type { CardLayout } from './scanner-page'
@@ -90,10 +92,14 @@ export async function loadDealership(db: Db, dealershipId: string) {
 }
 
 // ───────────────────────── Browser tab ─────────────────────────
-export interface Tab { browser: BrowserHandle, conn: CdpConnection, sid: string, targetId: string, loading: boolean, url: string, status: number | null, mainFrameId: string }
+export interface Tab { browser: BrowserHandle, conn: CdpConnection, sid: string, targetId: string, loading: boolean, url: string, status: number | null, mainFrameId: string
+  /** This tab has a browser to itself (crawls): closing the tab closes that browser. */
+  own?: boolean, gone?: boolean }
 
 /**
- * One warm browser per server instance, shared by previews and scans (each gets its own tab).
+ * One warm browser per server instance, shared by PREVIEWS and page detection (each gets its own tab).
+ * Crawls never use it — each crawl has a browser to itself (`openTab({ own: true })`), because in a shared
+ * one a crash on one dealer's site killed the other dealers' crawls too.
  * Starting Chromium costs 2–4 s and every fresh start looks like a new bot to the dealer's site —
  * reusing it makes clicking around the snapshot fast and far less likely to trip "too many requests".
  * The browser closes after a short idle time.
@@ -137,11 +143,29 @@ const BLOCKED_URLS = [
   '*trueCar*', '*cdk-ga*', '*dealerfire*/tracking*', '*cdn.cookielaw*', '*onetrust*', '*recaptcha*', '*gstatic.com/recaptcha*', '*maps.googleapis.com*', '*maps.gstatic.com*',
 ]
 
-export async function openTab(): Promise<Tab> {
+export async function openTab(opts: { own?: boolean, isolatePages?: boolean } = {}): Promise<Tab> {
+  if (opts.own) {
+    const browser = await openBrowser({ isolatePages: opts.isolatePages })
+    live.add(browser)
+    browser.conn.once('disconnected', () => live.delete(browser))
+    browser.conn.send('Browser.setDownloadBehavior', { behavior: 'deny' }).catch(() => {})
+    // (the same object: the browser's events update this very tab)
+    try { return Object.assign(await setUpTab(browser), { own: true }) }
+    catch (e) { live.delete(browser); await browser.close().catch(() => {}); throw e }
+  }
   if (pool.tabs >= MAX_TABS) throw createError({ statusCode: 429, statusMessage: 'The scanner is busy', message: 'The scanner is busy with other pages — wait a moment and try again' })
   const browser = await warmBrowser()
   pool.tabs++
   if (pool.idleTimer) { clearTimeout(pool.idleTimer); pool.idleTimer = null }
+  try { return await setUpTab(browser) }
+  catch (e) {
+    if (pool.browser === browser) pool.tabs = Math.max(0, pool.tabs - 1)
+    scheduleIdleClose()
+    throw e
+  }
+}
+
+async function setUpTab(browser: BrowserHandle): Promise<Tab> {
   let targetId = ''
   try {
     const { conn } = browser
@@ -192,15 +216,18 @@ export async function openTab(): Promise<Tab> {
     return t
   }
   catch (e) {
-    pool.tabs = Math.max(0, pool.tabs - 1)
     if (targetId) browser.conn.send('Target.closeTarget', { targetId }).catch(() => {})
-    scheduleIdleClose()
     throw e
   }
 }
 
 export async function closeTab(t: Tab) {
-  pool.tabs = Math.max(0, pool.tabs - 1)
+  if (t.gone) return
+  t.gone = true
+  if (t.own) { live.delete(t.browser); await t.browser.close().catch(() => {}); return }
+  // Only tabs of the browser that is open now count (a tab of a crashed browser was forgotten with it —
+  // counting it again closed the new browser while another tab was still using it).
+  if (pool.browser === t.browser) pool.tabs = Math.max(0, pool.tabs - 1)
   await t.conn.send('Target.closeTarget', { targetId: t.targetId }, undefined, 5000).catch(() => {})
   scheduleIdleClose()
 }
@@ -209,6 +236,15 @@ export async function evaluate<T = any>(t: Tab, expression: string, timeoutMs = 
   const r = await t.conn.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true }, t.sid, timeoutMs)
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description?.split('\n')[0] || r.exceptionDetails.text || 'Script error')
   return r.result?.value as T
+}
+
+/** A browser that stopped answering is as good as crashed: end it, so the crawl restarts instead of blaming the dealer's site. */
+async function assertResponsive(t: Tab) {
+  if (!t.conn.isDead(t.sid)) {
+    try { await t.conn.send('Browser.getVersion', {}, undefined, 8_000); return }
+    catch (e) { if (!isBrowserGone(e)) t.conn.dispose('it stopped answering') }
+  }
+  throw new BrowserGoneError(t.conn.closedReason)
 }
 
 async function waitForSettle(t: Tab, ms = 15_000) {
@@ -232,6 +268,7 @@ export async function goto(t: Tab, url: string, timeoutMs = 25_000, log?: (s: st
       log?.(`${url.replace(/^https?:\/\//, '')} is slow to answer — waiting a little longer`)
       await waitForSettle(t, 20_000)
       const alive = await evaluate<boolean>(t, '!!document.body && document.body.innerText.trim().length > 0', 5_000).catch(() => false)
+      if (!alive) await assertResponsive(t)
       if (!alive) throw createError({ statusCode: 504, statusMessage: 'The website did not respond', message: `${url.replace(/^https?:\/\//, '')} did not respond within ${Math.round((timeoutMs + 20_000) / 1000)} s. Try again later or check the address.` })
       return
     }
@@ -240,6 +277,7 @@ export async function goto(t: Tab, url: string, timeoutMs = 25_000, log?: (s: st
       throw createError({ statusCode: 502, statusMessage: 'Could not open the site', message: `Could not open ${url.replace(/^https?:\/\//, '')} (${r.errorText})` })
     }
     await waitForSettle(t, timeoutMs)
+    if (t.conn.isDead(t.sid)) throw new BrowserGoneError(t.conn.closedReason)
     // Akamai / Cloudflare "Access Denied": the site's bot protection refused this visitor.
     if (t.status === 403) {
       const title = await evaluate<string>(t, 'document.title', 5_000).catch(() => '')
@@ -751,7 +789,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     emit('scan', { id: String(doc._id) })
     emit('progress', doc.progress)
     log(`Starting a private browser${isServerless() ? ' in the cloud' : ''}${scannerProxy() ? ` · through proxy ${scannerProxy()!.host}` : ''}…`)
-    t = await openTab()
+    t = await openTab({ own: true })
     let tab = t
     let restarts = 0
     let lastRestartAt = ''
@@ -767,10 +805,16 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       if (restarts >= 12 || stalledRestarts >= 2) return false
       restarts++
       doc.progress.restarts = restarts
-      log(`The browser crashed (${String(e?.message || e).slice(0, 60)}) — starting a fresh one and continuing`)
-      try { await closeTab(tab) } catch {}
+      const isolatePages = stalledRestarts > 0 && isServerless()
+      log(`The browser crashed (${(tab.conn.closedReason || String(e?.message || e)).slice(0, 90)}) — starting a fresh one and continuing${isolatePages ? ', with every page in its own process' : ''}`)
+      console.warn('[Scanner] browser crashed', JSON.stringify({ dealership: doc.dealershipName, reason: String(e?.message || e).slice(0, 160), restarts, ...(await serverRoom()) }))
+      await closeTab(tab).catch(() => {})
       await sleep(1500)
-      t = tab = await openTab()
+      t = tab = await openTab({ own: true, isolatePages }).catch((err) => {
+        if (!isolatePages) throw err
+        log('Page isolation is not available on this server — starting the browser the usual way')
+        return openTab({ own: true })
+      })
       return true
     }
 
@@ -812,6 +856,8 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     }
     const mark = (e: ScopeEntry, patch: Partial<ScopeEntry>) => { Object.assign(e, patch); emit('progress', doc.progress) }
     const restartedList = new Set<string>()
+    /** Scan pages this run could not finish for a reason that is worth a retry (crash, no answer, out of time). */
+    const unfinished: string[] = []
     if (urls.length > 1) log(`Crawl plan: ${urls.length} scan pages — only these lists are read`)
     for (let u = 0; u < urls.length && !stop; u++) {
     try {
@@ -907,9 +953,11 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     }
     catch (e: any) {
       if (isBrowserGone(e)) throw e
-      mark(entry, { status: e?.statusCode === 403 ? 'blocked' : 'error', note: String(e?.message || e).slice(0, 160) })
-      if (urls.length > 1) { log(`Skipped: ${e?.message || e}`); continue }
-      throw e
+      const note = String(e?.message || e).slice(0, 160)
+      mark(entry, { status: e?.statusCode === 403 ? 'blocked' : 'error', note })
+      if (e?.statusCode !== 403) unfinished.push(`${scopePath(startUrl)}: ${note}`)
+      log(`Skipped: ${e?.message || e}`)
+      continue
     }
     // The card layout learned for this website on an earlier crawl (if the built-in reading needed help).
     let layout: CardLayout | null = await savedLayout(db, startUrl).catch(() => null)
@@ -987,7 +1035,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
         lastH = r.h
       }
       await collect(true)
-      if (tab.conn.closed) throw new Error('Browser connection is closed')
+      if (!res || tab.conn.isDead(tab.sid)) await assertResponsive(tab)
       // After a browser restart (or a resumed scan) pages are seen again: nothing "new" is normal then.
       const revisit = doc.progress.pagesVisited.includes(res?.url || tab.url)
       if (!revisit) doc.progress.pagesVisited.push(res?.url || tab.url)
@@ -1016,7 +1064,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
         }
       }
       if (!doc.allPages || doc.vehicles.length >= MAX_VEHICLES) break
-      if (Date.now() >= collectUntil) { log('Time limit for collecting reached — checking the photos found so far'); timeUp = true; stop = stop || u < urls.length - 1; break }
+      if (Date.now() >= collectUntil) { log('Time limit for collecting reached — checking the photos found so far'); timeUp = true; break }
       // Nothing new twice in a row = going in circles (also right after a restart, where one repeat is normal).
       zeroStreak = added === 0 && p > 1 ? zeroStreak + 1 : 0
       if (added === 0 && p > 1 && (!revisit || zeroStreak >= 2)) {
@@ -1028,7 +1076,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       if (advertised && doc.vehicles.length - countBefore >= advertised) break
 
       const next = await evaluate<any>(tab, FIND_NEXT_JS).catch(() => null)
-      if (tab.conn.closed) throw new Error('Browser connection is closed')
+      if (tab.conn.isDead(tab.sid)) throw new BrowserGoneError(tab.conn.closedReason)
       if (!next) {
         // No way forward although the site lists clearly more than was read: the list is incomplete — say so.
         const adv = doc.progress.advertisedByUrl?.[startUrl]
@@ -1099,12 +1147,19 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       mark(entry, { status: 'blocked', vehicles: listCount(), note: `The site refused result page ${blockedHere.page} (bot protection)` })
       await persist(true)
     }
+    else if (timeUp) {
+      // Not finished: the checkpoint stays, and autopilot continues from this result page.
+      unfinished.push(`${scopePath(startUrl)}: time limit reached on result page ${pageNo}`)
+      mark(entry, { status: 'stuck', vehicles: listCount(), note: 'Time limit reached before the end of this list' })
+      await persist(true)
+      break
+    }
     else if (!stop) {
       doc.progress.doneUrls.push(startUrl); doc.progress.resumeAt = null; doc.progress.blocked = (doc.progress.blocked || []).filter(b => b.url !== startUrl)
       mark(entry, {
         vehicles: listCount(),
-        status: emptyHere ? 'empty' : stuckPage || timeUp ? 'stuck' : 'done',
-        note: emptyHere ? 'No vehicle cards on this page' : stuckPage ? `Could not get past result page ${stuckPage - 1}` : timeUp ? 'Time limit reached before the end of this list' : '',
+        status: emptyHere ? 'empty' : stuckPage ? 'stuck' : 'done',
+        note: emptyHere ? 'No vehicle cards on this page' : stuckPage ? `Could not get past result page ${stuckPage - 1}` : '',
       })
       await persist(true)
     }
@@ -1113,9 +1168,23 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     catch (e: any) {
       // Same inventory page again on a fresh browser (already-collected vehicles are de-duplicated).
       if (await restartBrowser(e)) { u--; continue }
-      throw e
+      if (!isBrowserGone(e)) throw e
+      // This page keeps crashing the browser. Leave it for the retry and still read the other scan pages.
+      const url = urls[u]!
+      const entry = scopeEntry(url)
+      log(`The browser keeps crashing on ${scopePath(url)} — leaving this page for a retry`)
+      mark(entry, { status: 'error', note: String(e?.message || e).slice(0, 160) })
+      unfinished.push(`${scopePath(url)}: ${String(e?.message || e).slice(0, 120)}`)
+      await persist(true)
+      if (restarts >= 12) break
+      stalledRestarts = 0
+      lastRestartAt = ''
+      await closeTab(tab).catch(() => {})
+      t = tab = await openTab({ own: true })
     }
     }
+    // Pages after a time limit / repeated crashes were not read either.
+    if (unfinished.length && !stop) for (const e of doc.progress.scope || []) if (e.status === 'pending') Object.assign(e, { status: 'skipped', note: 'Not reached yet — the retry reads it' })
     // Scan pages the crawl never reached (stopped / paused early) say so instead of staying "pending".
     for (const e of doc.progress.scope || []) {
       if (e.status === 'pending') Object.assign(e, { status: 'skipped', note: pausing ? 'Not reached yet — continues when resumed' : 'Not reached — the crawl was stopped early' })
@@ -1131,13 +1200,24 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       if (doc.batchId) await batchNote(db, doc, 'stopped', { error: null }).catch(() => {})
       return
     }
-    if (doc.vehicles.length === 0) throw createError({ statusCode: 422, statusMessage: 'No vehicle cards found', message: emptyScopeMessage(doc) })
+    if (doc.vehicles.length === 0) throw createError({ statusCode: 422, statusMessage: 'No vehicle cards found', message: unfinished.length ? incompleteMessage(unfinished) : emptyScopeMessage(doc) })
     // Keep what was collected even if the photo step is cut short.
     await col.updateOne({ _id: doc._id }, { $set: { vehicles: doc.vehicles, progress: doc.progress, heartbeatAt: new Date().toISOString() } }).catch(() => {})
 
     // ── Photos ──
-    try { await analyzePhotos(tab, doc, { setProgress, log, deadline: analyzeUntil, db }) }
-    catch (e: any) { if (!(await restartBrowser(e))) throw e; await analyzePhotos(tab, doc, { setProgress, log, deadline: analyzeUntil, db }) }
+    stalledRestarts = 0
+    lastRestartAt = ''
+    for (;;) {
+      try { await analyzePhotos(tab, doc, { setProgress, log, deadline: analyzeUntil, db }); break }
+      catch (e: any) {
+        if (await restartBrowser(e)) continue // (photos measured before the crash are kept)
+        if (!isBrowserGone(e)) throw e
+        let left = 0
+        for (const i of doc.images) if (!i.hash && !i.error) { i.ok = false; i.error = 'Not checked (the browser crashed)'; left++ }
+        log(`The browser keeps crashing during the photo check — ${left} photos judged by their web address and text only`)
+        break
+      }
+    }
     await reclassify(db, doc, log)
     keepEvidencePictures(doc)
     refreshScopeCounts(doc)
@@ -1152,12 +1232,14 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     doc.error = blockedPages.length ? `Blocked by the dealer's site on result page ${blockedPages.map(b => b.page).join(', ')} — ${coverageText(doc)}; a retry continues from there`
       : stuck.length ? `Could not get past result page ${stuck.map(b => b.page - 1).join(', ')} — ${coverageText(doc)}` : null
     if (!blockedPages.length && stuck.length) doc.status = 'stopped'
+    // Pages that could not be read are never passed off as a finished crawl — autopilot goes back for them.
+    if (!blockedPages.length && !stop && unfinished.length) { doc.status = 'stopped'; doc.error = `${incompleteMessage(unfinished)} — ${coverageText(doc)}` }
     // A reading that cannot be right ("every card without a title or a photo") is not a finding:
     // it is shown for review, never saved to the CRM or emailed by itself.
     const unreliable = unreliableResult(doc.vehicles, sum)
     if (unreliable) { doc.status = 'stopped'; doc.error = unreliable; log(unreliable) }
     doc.progress.unreliable = unreliable || null
-    Object.assign(doc.progress, { phase: doc.status, message: unreliable ? 'The vehicle cards could not be read properly — the numbers are not reliable' : `${stop ? 'Stopped early — ' : blockedPages.length ? 'Partly blocked — ' : ''}${sum.total} vehicles · ${sum.withoutReal} without a real photo (${sum.withoutRealPct ?? 0}%)`, finishedAt: new Date().toISOString() })
+    Object.assign(doc.progress, { phase: doc.status, message: unreliable ? 'The vehicle cards could not be read properly — the numbers are not reliable' : `${stop ? 'Stopped early — ' : blockedPages.length ? 'Partly blocked — ' : unfinished.length ? 'Not complete yet — ' : ''}${sum.total} vehicles · ${sum.withoutReal} without a real photo (${sum.withoutRealPct ?? 0}%)`, finishedAt: new Date().toISOString() })
     log(`Done in ${Math.round((Date.now() - t0) / 1000)}s`)
     await col.updateOne({ _id: doc._id }, { $set: { status: doc.status, error: doc.error, progress: doc.progress, log: doc.log.slice(-60), vehicles: doc.vehicles, images: doc.images.map(stripImage), clusters: doc.clusters, evidenceThumbs: doc.evidenceThumbs || {}, heartbeatAt: new Date().toISOString() } })
     emit('progress', doc.progress)
@@ -1195,8 +1277,31 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
   }
 }
 
-/** The shared Chromium died (crash, out of memory, host teardown) — not the dealer's fault. */
-const isBrowserGone = (e: any) => /connection is closed|Target closed|Session closed|target crashed|Inspected target navigated or closed|browser (has )?disconnected|No target with given id/i.test(String(e?.message || e || ''))
+/** Starts with "Incomplete" — autopilot recognises it (scanner-batch.ts) and retries only the pages still missing. */
+const incompleteMessage = (unfinished: string[]) => `Incomplete — ${unfinished.length === 1 ? '1 scan page' : `${unfinished.length} scan pages`} not read to the end (${unfinished.join(' · ').slice(0, 300)})`
+
+/** Memory and temp space left on this server — logged with every crash, so the reason can be seen in the Vercel logs. */
+async function serverRoom() {
+  const tmp = await statfs(tmpdir()).catch(() => null)
+  return { memoryMb: Math.round(instanceMemory() / 1e6), freeMb: Math.round(freemem() / 1e6), tmpFreeMb: tmp ? Math.round(tmp.bavail * tmp.bsize / 1e6) : null, crawlsHere: crawls.size }
+}
+
+// ───────────────────────── Crawls per server instance ─────────────────────────
+/**
+ * Vercel (Fluid compute) puts several requests on ONE server instance, so two crawls "in their own
+ * invocation" can still share its memory. The memory option in nuxt.config.ts is ignored there — the size is
+ * the project's setting in the Vercel dashboard (Standard 2 GB, Performance 4 GB). Two Chromiums do not
+ * fit in 2 GB, so a small instance takes one crawl at a time.
+ */
+const crawls: Set<string> = g.__zrzCrawls ||= new Set()
+const instanceMemory = () => { const mb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE) || 0; return mb ? Math.min(mb * 1_048_576, totalmem()) : totalmem() }
+/** Reserve room for one crawl on this instance; null when it is full. Call the result to give the room back. */
+export function reserveCrawl(id: string): (() => void) | null {
+  const room = Number(process.env.SCANNER_CRAWLS_PER_INSTANCE) || (instanceMemory() >= 3.5e9 ? 2 : 1)
+  if (isServerless() && crawls.size >= room) return null
+  crawls.add(id)
+  return () => { crawls.delete(id) }
+}
 
 /**
  * What a batch keeps of one dealership's crawl: the totals, and each inventory page's own numbers —
@@ -1312,22 +1417,26 @@ async function analyzePhotos(t: Tab, doc: ScanDoc, o: { setProgress: (p: Partial
     try {
       let done = 0
       const queue = [...todo]
+      const plain = new Set<string>()
       const referer = doc.progress.pagesVisited[0] || doc.startUrl
       const worker = async () => {
         while (queue.length) {
           if (Date.now() > o.deadline) { timedOut = true; return }
           const batch = queue.splice(0, 4)
           const dl = await Promise.all(batch.map(async (img) => {
-            const r = await downloadImage(img.url, referer)
+            const r = await downloadImage(img.url, referer, plain.has(img.id))
             if ('error' in r) { img.ok = false; img.error = r.error; return null }
             return { id: img.id, b64: r.b64, mime: r.mime, thumb: true }
           }))
           const items = dl.filter(Boolean) as { id: string, b64: string, mime: string }[]
           if (items.length) {
-            const res = await t.conn.send('Runtime.evaluate', { expression: `(${ANALYZE_FN_JS})(${JSON.stringify(items)})`, returnByValue: true, awaitPromise: true }, asid, 60_000).catch((e: any) => ({ result: { value: items.map(i => ({ id: i.id, ok: false, error: e.message })) } }))
+            const res = await t.conn.send('Runtime.evaluate', { expression: `(${ANALYZE_FN_JS})(${JSON.stringify(items)})`, returnByValue: true, awaitPromise: true }, asid, 60_000).catch((e: any) => { if (isBrowserGone(e)) throw e; return { result: { value: items.map(i => ({ id: i.id, ok: false, error: e.message })) } } })
             for (const a of (res?.result?.value || []) as any[]) {
               const img = images.get(a.id)
-              if (img) Object.assign(img, a)
+              if (!img) continue
+              // Not readable in the modern format the site sent → ask once more for a plain JPEG / PNG.
+              if (!a.ok && /decod/i.test(a.error || '') && !plain.has(img.id)) { plain.add(img.id); queue.push(img); done--; continue }
+              Object.assign(img, a)
             }
           }
           done += batch.length

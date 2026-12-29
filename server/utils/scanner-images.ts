@@ -125,12 +125,12 @@ const STOCK_TEXT = /stock\s*(photo|image)|for\s*illustration|representative\s*(p
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 /** Download one image (server-side, so cross-origin rules don't apply). */
-export async function downloadImage(url: string, referer: string): Promise<{ b64: string, mime: string, bytes: number } | { error: string }> {
+export async function downloadImage(url: string, referer: string, plain = false): Promise<{ b64: string, mime: string, bytes: number } | { error: string }> {
   if (!/^https?:\/\//i.test(url)) return { error: 'not an http(s) image' }
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), 12_000)
   try {
-    const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'user-agent': UA, 'accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8', 'referer': referer } })
+    const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'user-agent': UA, 'accept': plain ? 'image/jpeg,image/png' : 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8', 'referer': referer } })
     if (!res.ok) return { error: `HTTP ${res.status}` }
     const mime = (res.headers.get('content-type') || '').split(';')[0]!.trim().toLowerCase()
     const buf = Buffer.from(await res.arrayBuffer())
