@@ -14,7 +14,11 @@ export default defineEventHandler(async (event) => {
     const updateDoc: Record<string, any> = { updatedAt: new Date().toISOString() }
     if (body.enabled !== undefined) {
       updateDoc.enabled = !!body.enabled
-      if (updateDoc.enabled) updateDoc.disabledReason = ''
+      if (updateDoc.enabled) {
+        updateDoc.disabledReason = ''
+        // Switched back on: sending starts from the next scheduled day (see invoice-automation.ts)
+        updateDoc.autoSendFrom = new Date().toISOString()
+      }
     }
     if (typeof body.name === 'string' && body.name.trim()) updateDoc.name = body.name.trim()
 

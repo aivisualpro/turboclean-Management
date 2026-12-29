@@ -11,6 +11,10 @@
  *    so overlapping schedulers/processes can never double-send.
  *  - Already-emailed invoices are never re-sent (only Draft invoices inside
  *    a bounded date window are delivered).
+ *  - Scheduled runs never send invoices from before `autoSendFrom` (set when the scheduler first
+ *    sees an automation, and again when its schedule changes or it is switched back on), except
+ *    the day or week that had just been completed at that moment.
+ *  - A run whose emails failed is retried twice, 30 minutes apart. Only Drafts are re-sent.
  *  - Every run is recorded in turboCleanAutomationRuns for full auditability.
  *
  * Collections: turboCleanInvoiceAutomations, turboCleanAutomationRuns
@@ -33,8 +37,8 @@ function pad(n: number) { return String(n).padStart(2, '0') }
 function dateStrFromUTC(d: Date) { return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}` }
 
 /** Civil "today" in the automation's timezone, plus derived helpers */
-export function civilNow(tz: string) {
-  const now = nowInTimezone(tz || 'America/New_York')
+export function civilNow(tz: string, at = new Date()) {
+  const now = nowInTimezone(tz || 'America/New_York', at)
   const todayUTC = new Date(Date.UTC(now.year, now.month - 1, now.day))
   const weekdayName = WEEKDAY_NAMES[todayUTC.getUTCDay()] as string
   // Monday-start of the current civil week (ISO)
@@ -42,7 +46,7 @@ export function civilNow(tz: string) {
   const weekStartUTC = new Date(todayUTC.getTime() - (dow - 1) * 86400000)
   // Offset between civil time and real time (minute precision, DST-aware "right now")
   const civilNowMs = Date.UTC(now.year, now.month - 1, now.day, now.hour, now.minute)
-  const offsetMs = civilNowMs - Date.now()
+  const offsetMs = civilNowMs - at.getTime()
   return { ...now, todayUTC, todayStr: dateStrFromUTC(todayUTC), weekdayName, weekStartUTC, offsetMs }
 }
 
@@ -53,6 +57,9 @@ function parseTime(t: string): { h: number, m: number } {
 
 /** A run is considered crashed (and reclaimable) after this long stuck in 'Running' */
 const STALE_RUNNING_MS = 15 * 60_000
+
+const RETRY_AFTER_MS = 30 * 60_000
+const MAX_RETRIES = 2
 
 function scheduledDayMatches(a: any, weekdayName: string): boolean {
   if (a.frequency === 'weekly') return (a.weekday || 'Monday') === weekdayName
@@ -68,7 +75,10 @@ function scheduledDayMatches(a: any, weekdayName: string): boolean {
  */
 export function latestOwedRunDay(a: any, c: ReturnType<typeof civilNow>): string | null {
   const { h, m } = parseTime(a.time)
-  const createdMs = a.createdAt ? new Date(a.createdAt).getTime() : 0
+  const createdMs = Math.max(
+    a.createdAt ? new Date(a.createdAt).getTime() : 0,
+    a.autoSendFrom ? new Date(a.autoSendFrom).getTime() : 0,
+  )
 
   for (let i = 0; i <= 6; i++) {
     const day = new Date(c.todayUTC.getTime() - i * 86400000)
@@ -107,6 +117,8 @@ export function isAutomationDue(a: any, c: ReturnType<typeof civilNow>): { due: 
     const staleRunning = a.lastRunStatus === 'Running'
       && a.lastRunAt
       && a.lastRunAt < new Date(Date.now() - STALE_RUNNING_MS).toISOString()
+    const retryDue = a.autoRetryAt && a.autoRetryAt <= new Date().toISOString()
+    if (retryDue) return { due: true, reason: 'Retrying emails that failed.' }
     if (!staleRunning) {
       return { due: false, reason: `Already ran for ${a.lastRunKey}.` }
     }
@@ -248,6 +260,12 @@ export async function runInvoiceAutomation(
         : new Date(c.todayUTC.getTime() - 86400000)
       const billingDayStr = dateStrFromUTC(billingDayUTC)
       windowStartStr = dateStrFromUTC(new Date(billingDayUTC.getTime() - DAILY_DELIVERY_LOOKBACK_DAYS * 86400000))
+      if (opts.trigger === 'schedule' && automation.autoSendFrom) {
+        // Same rule as weekly below: no surprise emails for a backlog of old drafts
+        const from = civilNow(automation.timezone || 'America/New_York', new Date(automation.autoSendFrom))
+        const firstDay = automation.billingDay === 'same' ? from.todayStr : dateStrFromUTC(new Date(from.todayUTC.getTime() - 86400000))
+        if (firstDay > windowStartStr) windowStartStr = firstDay
+      }
 
       const q: any = {
         type: 'Daily',
@@ -261,6 +279,13 @@ export async function runInvoiceAutomation(
     else {
       const weekStartStr = dateStrFromUTC(c.weekStartUTC)
       windowStartStr = dateStrFromUTC(new Date(c.weekStartUTC.getTime() - WEEKLY_DELIVERY_LOOKBACK_DAYS * 86400000))
+      if (opts.trigger === 'schedule' && automation.autoSendFrom) {
+        // Weekly invoices are dated the Sunday that ends their week. Start at the last week completed
+        // when automatic sending began, so a backlog of old drafts is not emailed by surprise.
+        const from = civilNow(automation.timezone || 'America/New_York', new Date(automation.autoSendFrom))
+        const firstWeekEnd = dateStrFromUTC(new Date(from.weekStartUTC.getTime() - 86400000))
+        if (firstWeekEnd > windowStartStr) windowStartStr = firstWeekEnd
+      }
 
       const q: any = {
         type: 'Weekly',
@@ -382,11 +407,17 @@ export async function runInvoiceAutomation(
   catch (err: any) {
     console.error(`[Invoice Automation] "${automation.name}" crashed:`, err)
     run.status = 'Failed'
+    run.crashed = true
     run.summary = `Run crashed: ${err.message}`
     run.errors.push({ error: err.message })
   }
 
   run.finishedAt = new Date()
+
+  // Try again soon when emails failed (a missing recipient won't fix itself, so not for that)
+  const retries = automation.autoRetryAt ? (automation.autoRetryCount || 0) : 0
+  const retry = opts.trigger === 'schedule' && (run.emailsFailed > 0 || run.crashed) && retries < MAX_RETRIES
+  if (retry) run.summary += ' · trying again in 30 minutes'
 
   // ── 5. Record the run + update automation bookkeeping ───────────────────
   await runsCol.insertOne(run).catch((e: any) => console.error('[Invoice Automation] Failed to record run:', e?.message))
@@ -399,7 +430,9 @@ export async function runInvoiceAutomation(
         lastRunStatus: run.status,
         lastRunSummary: run.summary,
         updatedAt: new Date().toISOString(),
+        ...(retry ? { autoRetryAt: new Date(Date.now() + RETRY_AFTER_MS).toISOString(), autoRetryCount: retries + 1 } : {}),
       },
+      ...(retry ? {} : { $unset: { autoRetryAt: '', autoRetryCount: '' } }),
       $inc: { runsCount: 1 },
     },
   ).catch(() => {})
@@ -432,6 +465,12 @@ export async function processDueInvoiceAutomations(
     // One broken automation (bad timezone, corrupt doc) must never stall the rest
     try {
       const c = civilNow(automation.timezone || 'America/New_York')
+
+      if (!opts.force && !automation.autoSendFrom) {
+        await automationsCol.updateOne({ _id: automation._id, autoSendFrom: { $exists: false } }, { $set: { autoSendFrom: new Date().toISOString() } })
+        results.push({ automation: label, skipped: true, reason: 'Now being watched. It sends from its next scheduled day.' })
+        continue
+      }
 
       // End date reached → auto-disable
       if (automation.endDate && automation.endDate < c.todayStr) {
@@ -471,6 +510,8 @@ export async function processDueInvoiceAutomations(
                 { lastRunKey: { $ne: c.todayStr } },
                 // same-day reclaim only for crashed runs
                 { lastRunKey: c.todayStr, lastRunStatus: 'Running' },
+                // same-day retry of a run whose emails failed
+                ...(automation.autoRetryAt ? [{ autoRetryAt: automation.autoRetryAt }] : []),
               ],
             }],
           }

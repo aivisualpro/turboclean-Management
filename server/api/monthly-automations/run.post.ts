@@ -1,6 +1,7 @@
 import { ObjectId } from 'mongodb'
 import { connectToDatabase } from '../../utils/mongodb'
 import { runMonthlyAutomation } from '../../utils/monthly-automation'
+import { lockMonthlyAutomation, unlockMonthlyAutomation } from '../../utils/monthly-schedule'
 
 // Manual run — generates (or reuses) the invoice for the billing month and sends it now
 export default defineEventHandler(async (event) => {
@@ -20,7 +21,16 @@ export default defineEventHandler(async (event) => {
     if (!automation)
       return { success: false, message: 'Automation not found' }
 
-    const result = await runMonthlyAutomation(db, automation, { force: true })
+    if (!(await lockMonthlyAutomation(db, automation)))
+      return { success: false, message: 'This invoice is already being sent. Check again in a minute.' }
+
+    let result: any
+    try {
+      result = await runMonthlyAutomation(db, automation, { force: true })
+    }
+    finally {
+      await unlockMonthlyAutomation(db, automation)
+    }
 
     if (!result.success) {
       return { success: false, message: result.error || 'Run failed', ...result }

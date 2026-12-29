@@ -9,8 +9,8 @@ const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 
 // ── Timezone helpers ─────────────────────────────────────────────────────────
 
-/** Returns current date/time parts in the given IANA timezone */
-export function nowInTimezone(tz: string) {
+/** Returns the date/time parts (now, unless `at` is given) in the given IANA timezone */
+export function nowInTimezone(tz: string, at = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
     year: 'numeric',
@@ -19,7 +19,7 @@ export function nowInTimezone(tz: string) {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  }).formatToParts(new Date())
+  }).formatToParts(at)
   const get = (type: string) => parts.find(p => p.type === type)?.value || '00'
   const year = Number(get('year'))
   const month = Number(get('month'))
@@ -98,7 +98,7 @@ export function buildEmailHtml(invoiceHtml: string, emailBody?: string): string 
  *  2. Emails it to the automation's recipients (fallback: dealer receiveInvoices contacts)
  *  3. Updates the automation's run bookkeeping
  */
-export async function runMonthlyAutomation(db: any, automation: any, opts: { force?: boolean } = {}) {
+export async function runMonthlyAutomation(db: any, automation: any, opts: { force?: boolean, scheduled?: { year: number, month: number } } = {}) {
   const invoicesCol = db.collection('turboCleanInvoices')
   const emailLogsCol = db.collection('turboCleanEmailLogs')
   const automationsCol = db.collection('turboCleanMonthlyAutomations')
@@ -107,8 +107,9 @@ export async function runMonthlyAutomation(db: any, automation: any, opts: { for
   const now = nowInTimezone(tz)
 
   // ── Billing month (current or previous relative to run date) ──────────────
-  let year = now.year
-  let month = now.month
+  // A scheduled run bills for the month it was due in, even when it is caught up a few days later
+  let year = opts.scheduled?.year ?? now.year
+  let month = opts.scheduled?.month ?? now.month
   if (automation.billingMonth === 'previous') {
     month -= 1
     if (month === 0) {
@@ -200,6 +201,15 @@ export async function runMonthlyAutomation(db: any, automation: any, opts: { for
       invoiceNumber: invoice.number,
       error: 'No recipients: automation has no emails and dealer has no receiveInvoices contacts',
     }
+  }
+
+  // Retry of a scheduled run: leave out anyone who already got this invoice
+  if (opts.scheduled) {
+    const sentLogs = await emailLogsCol.find({ invoiceId: invoice._id.toString(), automationId, status: 'Sent' }).project({ email: 1 }).toArray()
+    const alreadySent = new Set(sentLogs.map((l: any) => l.email))
+    targetEmails = [...new Set(targetEmails)].filter(e => !alreadySent.has(e))
+    if (targetEmails.length === 0)
+      return { success: true, invoiceNumber: invoice.number, monthLabel, emailsSent: 0, emailsFailed: 0, recipients: [], errors: [] }
   }
 
   // ── Build email ────────────────────────────────────────────────────────────
@@ -296,7 +306,8 @@ export async function runMonthlyAutomation(db: any, automation: any, opts: { for
     { _id: automation._id },
     {
       $set: {
-        lastRunKey: `${now.year}-${String(now.month).padStart(2, '0')}`,
+        // Scheduled runs are marked done by monthly-schedule.ts, so a failed send can be retried
+        ...(!opts.scheduled && emailsSent > 0 ? { lastRunKey: `${now.year}-${String(now.month).padStart(2, '0')}` } : {}),
         lastRunAt: new Date().toISOString(),
         lastInvoiceNumber: invoice.number,
         lastRunStatus: emailsSent > 0 ? 'Sent' : 'Failed',

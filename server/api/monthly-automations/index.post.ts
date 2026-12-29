@@ -60,7 +60,14 @@ export default defineEventHandler(async (event) => {
       let objectId: any = id
       try { objectId = new ObjectId(id) }
       catch { }
-      const result = await collection.updateOne({ _id: objectId }, { $set: doc })
+      // New schedule or switched back on: start from the next scheduled date, never send a past one
+      const before: any = await collection.findOne({ _id: objectId })
+      const scheduleKeys = ['scheduleType', 'dayOfMonth', 'nth', 'weekday', 'time', 'timezone'] as const
+      const restart = before && ((doc.enabled && !before.enabled) || scheduleKeys.some(k => String(before[k] ?? '') !== String(doc[k])))
+      const result = await collection.updateOne(
+        { _id: objectId },
+        { $set: { ...doc, ...(restart ? { autoSendFrom: new Date().toISOString() } : {}) } },
+      )
       if (result.matchedCount === 0)
         return { success: false, message: 'Automation not found' }
       return { success: true, message: `Automation "${doc.name}" updated.`, id }
@@ -73,6 +80,7 @@ export default defineEventHandler(async (event) => {
       lastInvoiceNumber: '',
       lastRunStatus: '',
       runsCount: 0,
+      autoSendFrom: new Date().toISOString(),
       createdAt: new Date().toISOString(),
     } as any)
 

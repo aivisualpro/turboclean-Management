@@ -13,6 +13,9 @@ export default defineEventHandler(async (event) => {
   const allowed: any = {}
   if (typeof body.enabled === 'boolean')
     allowed.enabled = body.enabled
+  // Switched back on: start from the next scheduled date, never send what was due while it was off
+  if (body.enabled === true)
+    allowed.autoSendFrom = new Date().toISOString()
   if (typeof body.endDate === 'string')
     allowed.endDate = body.endDate
   if (Object.keys(allowed).length === 0)
