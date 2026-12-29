@@ -18,12 +18,12 @@
  * photo checks at ~88%, so there is always time left to classify and save what was found.
  */
 import { statfs } from 'node:fs/promises'
-import { freemem, tmpdir, totalmem } from 'node:os'
+import { freemem, tmpdir } from 'node:os'
 import process from 'node:process'
 import type { Db } from 'mongodb'
 import type { SessionActor } from './crm'
 import { CRM_COLLECTIONS, str } from './crm'
-import { BrowserGoneError, isBrowserGone, isServerless, openBrowser, SCANNER_VIEWPORT, scannerProxy } from './scanner-cdp'
+import { BrowserGoneError, instanceMemory, isBrowserGone, isServerless, openBrowser, SCANNER_VIEWPORT, scannerProxy } from './scanner-cdp'
 import type { BrowserHandle, CdpConnection } from './scanner-cdp'
 import { ANALYZE_FN_JS, EXTRACT_JS, FIND_NEXT_JS, HOTSPOTS_JS, NAV_LINKS_JS, SCANNER_BOOTSTRAP_JS, SCROLL_STEP_JS, extractWith } from './scanner-page'
 import type { CardLayout } from './scanner-page'
@@ -244,7 +244,7 @@ async function assertResponsive(t: Tab) {
     try { await t.conn.send('Browser.getVersion', {}, undefined, 8_000); return }
     catch (e) { if (!isBrowserGone(e)) t.conn.dispose('it stopped answering') }
   }
-  throw new BrowserGoneError(t.conn.closedReason)
+  throw new BrowserGoneError(t.conn.goneReason(t.sid))
 }
 
 async function waitForSettle(t: Tab, ms = 15_000) {
@@ -277,7 +277,7 @@ export async function goto(t: Tab, url: string, timeoutMs = 25_000, log?: (s: st
       throw createError({ statusCode: 502, statusMessage: 'Could not open the site', message: `Could not open ${url.replace(/^https?:\/\//, '')} (${r.errorText})` })
     }
     await waitForSettle(t, timeoutMs)
-    if (t.conn.isDead(t.sid)) throw new BrowserGoneError(t.conn.closedReason)
+    if (t.conn.isDead(t.sid)) throw new BrowserGoneError(t.conn.goneReason(t.sid))
     // Akamai / Cloudflare "Access Denied": the site's bot protection refused this visitor.
     if (t.status === 403) {
       const title = await evaluate<string>(t, 'document.title', 5_000).catch(() => '')
@@ -806,7 +806,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       restarts++
       doc.progress.restarts = restarts
       const isolatePages = stalledRestarts > 0 && isServerless()
-      log(`The browser crashed (${(tab.conn.closedReason || String(e?.message || e)).slice(0, 90)}) — starting a fresh one and continuing${isolatePages ? ', with every page in its own process' : ''}`)
+      log(`The browser crashed (${(tab.conn.goneReason(tab.sid) || String(e?.message || e)).slice(0, 90)} · server memory ${Math.round(freemem() / 1e6)} of ${Math.round(instanceMemory() / 1e6)} MB free) — starting a fresh one and continuing${isolatePages ? ', with every page in its own process' : ''}`)
       console.warn('[Scanner] browser crashed', JSON.stringify({ dealership: doc.dealershipName, reason: String(e?.message || e).slice(0, 160), restarts, ...(await serverRoom()) }))
       await closeTab(tab).catch(() => {})
       await sleep(1500)
@@ -873,6 +873,10 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
     /** Result pages of this list live under this address (the scan page, or where the site forwarded it). */
     let listBase = startUrl
     let emptyHere = false
+    /** Vehicles were read here before, but this time the page showed none: not finished, and not "empty". */
+    let vanished = false
+    /** Height of the list before "Load more" was clicked. */
+    let heightBefore = 0
     let timeUp = false
     if (doc.progress.doneUrls.includes(startUrl)) { log(`Already collected: ${startUrl.replace(/^https?:\/\/[^/]+/, '') || '/'} — skipping (saved earlier)`); continue }
     const resumeAt = doc.progress.resumeAt?.url === startUrl ? doc.progress.resumeAt : null
@@ -944,7 +948,13 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       if (resumeAt?.clicks) {
         log(`Fast-forwarding ${resumeAt.clicks} result page${resumeAt.clicks === 1 ? '' : 's'} to the checkpoint`)
         for (let k = 0; k < resumeAt.clicks; k++) {
-          const ok = await evaluate<boolean>(tab, `(() => { const n = ${FIND_NEXT_JS}; if (!n) return false; if (n.kind === 'href') { location.href = n.href; return true } const el = document.querySelector('[data-zrz-next]'); if (el) { el.click(); return true } return false })()`).catch(() => false)
+          // (the button appears only after the vehicles did — give a slow page time to show it)
+          let ok = false
+          for (let w = 0; w < 10 && !ok; w++) {
+            if (w) await sleep(1000)
+            ok = await evaluate<boolean>(tab, `(() => { const n = ${FIND_NEXT_JS}; if (!n) return false; if (n.kind === 'href') { location.href = n.href; return true } const el = document.querySelector('[data-zrz-next]'); if (el) { el.click(); return true } return false })()`).catch(() => false)
+            if (tab.conn.isDead(tab.sid)) throw new BrowserGoneError(tab.conn.goneReason(tab.sid))
+          }
           if (!ok) { log('Could not fast-forward any further — collecting from here'); break }
           await sleep(1200)
           await waitForSettle(tab, 15_000)
@@ -1018,7 +1028,11 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       }
       // Scroll top → bottom so lazy images and infinite-scroll batches load; collect as we go so
       // virtualised lists (cards removed once off-screen) are captured too.
-      await evaluate(tab, 'window.scrollTo({ top: 0, behavior: "instant" })').catch(() => {})
+      // A "Load more" click adds vehicles below the ones already read: carry on from there instead of the top.
+      const height = await evaluate<number>(tab, 'document.documentElement.scrollHeight').catch(() => 0)
+      const from = heightBefore && height > heightBefore * 1.1 ? Math.max(0, heightBefore - 2 * SCANNER_VIEWPORT.height) : 0
+      heightBefore = 0
+      await evaluate(tab, `window.scrollTo({ top: ${from}, behavior: "instant" })`).catch(() => {})
       await sleep(300)
       let stableAtBottom = 0
       let lastH = 0
@@ -1034,6 +1048,9 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
         }
         lastH = r.h
       }
+      // Some sites fill the list seconds after the page has loaded: no cards yet is not the same as no vehicles.
+      if (p === 1 && !pageCards) await collect()
+      for (let w = 0; w < 10 && p === 1 && !pageCards && !stop && !tab.conn.isDead(tab.sid); w++) { await sleep(1200); await collect() }
       await collect(true)
       if (!res || tab.conn.isDead(tab.sid)) await assertResponsive(tab)
       // After a browser restart (or a resumed scan) pages are seen again: nothing "new" is normal then.
@@ -1042,7 +1059,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       await persist(true)
       log(`${urls.length > 1 ? 'Result page' : 'Page'} ${page}: ${pageCards} cards on screen, ${added} new — ${res?.strategy === 'known' ? 'recognised layout' : res?.strategy === 'learned' ? 'layout read by AI' : 'detected by structure'}`)
       mark(entry, { vehicles: listCount(), resultPages: Math.max(entry.resultPages, page), advertised: doc.progress.advertisedByUrl?.[startUrl] ?? entry.advertised })
-      if (pageCards === 0 && p === 1) { log('No vehicle cards on this page — moving on'); emptyHere = !resumeAt; break }
+      if (pageCards === 0 && p === 1) { log('No vehicle cards on this page — moving on'); vanished = listCount() > 0; emptyHere = !resumeAt && !vanished; break }
       // A pre-owned list does not turn into new cars on a later result page (and the other way round):
       // when it does, the site's "next" left the list's filter. Those cards are not part of this list.
       if (p > 1 && addedHere.length >= 4) {
@@ -1076,7 +1093,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       if (advertised && doc.vehicles.length - countBefore >= advertised) break
 
       const next = await evaluate<any>(tab, FIND_NEXT_JS).catch(() => null)
-      if (tab.conn.isDead(tab.sid)) throw new BrowserGoneError(tab.conn.closedReason)
+      if (tab.conn.isDead(tab.sid)) throw new BrowserGoneError(tab.conn.goneReason(tab.sid))
       if (!next) {
         // No way forward although the site lists clearly more than was read: the list is incomplete — say so.
         const adv = doc.progress.advertisedByUrl?.[startUrl]
@@ -1120,6 +1137,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
         log(`Clicking “${next.label}”`)
         await sleep(400)
         const urlBefore = tab.url
+        heightBefore = await evaluate<number>(tab, 'document.documentElement.scrollHeight').catch(() => 0)
         // A real click first (trusted event); the element's own click() if that is not possible.
         if (!(await trustedClick(tab))) await evaluate(tab, `(() => { const el = document.querySelector('[data-zrz-next]'); if (el) el.click(); return !!el })()`)
         await sleep(1500)
@@ -1133,6 +1151,7 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
         }
         if (urlAfter && urlAfter !== urlBefore && /^https?:/.test(urlAfter)) { ckBase = urlAfter; ckClicks = 0 }
         else ckClicks++
+        if (urlAfter !== urlBefore) heightBefore = 0
         doc.progress.resumeAt = { url: startUrl, href: ckBase, page: page + 1, clicks: ckClicks }
         await persist(true)
       }
@@ -1153,6 +1172,12 @@ async function runScan(db: Db, doc: ScanDoc, emit: Emit, opts: { isClosed: () =>
       mark(entry, { status: 'stuck', vehicles: listCount(), note: 'Time limit reached before the end of this list' })
       await persist(true)
       break
+    }
+    else if (vanished && !stop) {
+      // Keep what was read earlier and go back for the rest.
+      unfinished.push(`${scopePath(startUrl)}: the list did not load this time`)
+      mark(entry, { status: 'stuck', vehicles: listCount(), note: 'The list did not load this time — the retry reads it again' })
+      await persist(true)
     }
     else if (!stop) {
       doc.progress.doneUrls.push(startUrl); doc.progress.resumeAt = null; doc.progress.blocked = (doc.progress.blocked || []).filter(b => b.url !== startUrl)
@@ -1290,14 +1315,14 @@ async function serverRoom() {
 /**
  * Vercel (Fluid compute) puts several requests on ONE server instance, so two crawls "in their own
  * invocation" can still share its memory. The memory option in nuxt.config.ts is ignored there — the size is
- * the project's setting in the Vercel dashboard (Standard 2 GB, Performance 4 GB). Two Chromiums do not
- * fit in 2 GB, so a small instance takes one crawl at a time.
+ * the project's setting in the Vercel dashboard (Standard 2 GB, Performance 4 GB). Two Chromiums on
+ * one instance crash each other, so an instance takes one crawl at a time; the next one goes to another instance
+ * or waits. SCANNER_CRAWLS_PER_INSTANCE=2 allows more on a big one.
  */
 const crawls: Set<string> = g.__zrzCrawls ||= new Set()
-const instanceMemory = () => { const mb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE) || 0; return mb ? Math.min(mb * 1_048_576, totalmem()) : totalmem() }
 /** Reserve room for one crawl on this instance; null when it is full. Call the result to give the room back. */
 export function reserveCrawl(id: string): (() => void) | null {
-  const room = Number(process.env.SCANNER_CRAWLS_PER_INSTANCE) || (instanceMemory() >= 3.5e9 ? 2 : 1)
+  const room = Number(process.env.SCANNER_CRAWLS_PER_INSTANCE) || 1
   if (isServerless() && crawls.size >= room) return null
   crawls.add(id)
   return () => { crawls.delete(id) }

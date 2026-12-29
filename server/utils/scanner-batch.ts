@@ -326,7 +326,7 @@ export async function sendBatchEmails(db: Db, id: string, assignments: SendAssig
 
 // ───────────────────────── Autopilot (server-run) ─────────────────────────
 const MAX_ATTEMPTS = 4
-const CRASH_RE = /connection is closed|target closed|session closed|crashed|disconnected|cut off|did not respond|timed out|did not start|could not prepare/i
+const CRASH_RE = /connection is closed|target closed|session closed|crashed|disconnected|cut off|did not respond|timed out|did not start|could not prepare|\bspawn\b|ETXTBSY/i
 /** An item the server lost (crash / cut off) that autopilot should pick up again. */
 /** Partly blocked by the dealer's bot protection — retried later from the blocked page (cool-down grows each attempt). */
 export const isBlocked = (i: BatchItem) => i.status === 'stopped' && /blocked by the dealer/i.test(i.error || '')

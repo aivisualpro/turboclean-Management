@@ -19,8 +19,8 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir, totalmem } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 
@@ -43,7 +43,7 @@ export class CdpConnection extends EventEmitter {
   closed = false
   /** Why the browser went away (exit code / signal) — shown in the crawl log. */
   closedReason = ''
-  private deadSessions = new Set<string>()
+  private deadSessions = new Map<string, string>()
   constructor(private writeRaw: (msg: string) => void) { super(); this.setMaxListeners(100) }
 
   /** Feed one raw JSON message from the transport. */
@@ -68,7 +68,7 @@ export class CdpConnection extends EventEmitter {
   }
 
   send<T = any>(method: string, params: Record<string, any> = {}, sessionId?: string, timeoutMs = 30_000): Promise<T> {
-    if (this.closed || (sessionId && this.deadSessions.has(sessionId))) return Promise.reject(new BrowserGoneError(this.closedReason))
+    if (this.closed || (sessionId && this.deadSessions.has(sessionId))) return Promise.reject(new BrowserGoneError(this.goneReason(sessionId)))
     const id = ++this.seq
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)) }, timeoutMs)
@@ -80,8 +80,11 @@ export class CdpConnection extends EventEmitter {
 
   isDead(sessionId?: string) { return this.closed || (!!sessionId && this.deadSessions.has(sessionId)) }
 
+  /** Why this tab (or the whole browser) is gone. */
+  goneReason(sessionId?: string) { return this.closedReason || (sessionId && this.deadSessions.get(sessionId)) || '' }
+
   private failSession(sessionId: string, reason: string) {
-    this.deadSessions.add(sessionId)
+    this.deadSessions.set(sessionId, reason)
     for (const [id, p] of this.pending) if (p.sessionId === sessionId) { clearTimeout(p.timer); this.pending.delete(id); p.reject(new BrowserGoneError(reason)) }
   }
 
@@ -145,14 +148,46 @@ export const SCANNER_VIEWPORT = { width: 1440, height: 900 }
 const DEFAULT_PACK_URL = 'https://github.com/Sparticuz/chromium/releases/download/v153.0.0/chromium-v153.0.0-pack.x64.tar'
 export const isServerless = () => !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.SCANNER_SERVERLESS === '1')
 
+/**
+ * Unpack Chromium into /tmp exactly once per server instance.
+ * The package takes "/tmp/chromium exists" as "ready", but the file exists from the first unpacked byte:
+ * a second crawl starting meanwhile ran a half-written browser ("spawn ETXTBSY", or an instant crash because
+ * its libraries were still missing). So everyone waits for the same unpack, and a marker written at the very
+ * end tells a complete copy from one that was cut off (those are removed and unpacked again).
+ */
+const unpacking: { job: Promise<string> | null } = (globalThis as any).__zrzChromiumUnpack ||= { job: null }
+function unpackChromium(Chromium: any): Promise<string> {
+  return unpacking.job ||= (async () => {
+    const url = process.env.SCANNER_CHROMIUM_PACK_URL || DEFAULT_PACK_URL
+    const marker = join(tmpdir(), 'zrz-chromium-ready')
+    const ready = () => { try { return readFileSync(marker, 'utf8') === url && existsSync(join(tmpdir(), 'chromium')) } catch { return false } }
+    for (let attempt = 1; ; attempt++) {
+      if (!ready()) for (const f of ['zrz-chromium-ready', 'chromium', 'chromium-pack', 'fonts', 'al2023', 'libEGL.so', 'libGLESv2.so', 'libvk_swiftshader.so', 'libvulkan.so.1', 'vk_swiftshader_icd.json']) rmSync(join(tmpdir(), f), { recursive: true, force: true })
+      try {
+        const binary: string = await Chromium.executablePath(url)
+        writeFileSync(marker, url)
+        return binary
+      }
+      catch (e) { if (attempt >= 2) throw e }
+    }
+  })().catch((e) => { unpacking.job = null; throw e })
+}
+
 /** Serverless Chromium: binary path + the flags it needs (single process, no sandbox, /tmp only). */
 async function serverlessChromium(): Promise<{ binary: string, args: string[] }> {
   const mod: any = await import('@sparticuz/chromium-min')
   const Chromium = mod.default || mod
-  try { Chromium.setGraphicsMode = false } catch {} // no WebGL needed — skips unpacking SwiftShader
-  const binary = await Chromium.executablePath(process.env.SCANNER_CHROMIUM_PACK_URL || DEFAULT_PACK_URL)
-  return { binary, args: Chromium.args as string[] }
+  try { Chromium.setGraphicsMode = false } catch {} // no WebGL needed
+  return { binary: await unpackChromium(Chromium), args: Chromium.args as string[] }
 }
+
+/** Memory of this server instance in bytes. */
+export const instanceMemory = () => { const mb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE) || 0; return mb ? Math.min(mb * 1_048_576, totalmem()) : totalmem() }
+/**
+ * Script memory one page may use. "Load more" lists keep every vehicle in ONE page, so it grows with each
+ * click; a fixed 512 MB killed the browser part-way down such lists, at the same spot on every retry.
+ */
+const pageHeapMb = () => Number(process.env.SCANNER_PAGE_HEAP_MB) || Math.round(Math.min(2048, Math.max(1024, instanceMemory() / 1_048_576 * 0.5)))
 
 /**
  * SCANNER_PROXY — send the crawler's page traffic through a proxy (e.g. a US residential proxy, so dealer
@@ -197,7 +232,7 @@ export async function openBrowser(opts: { proxy?: boolean, isolatePages?: boolea
       '--disable-gpu',
       // Memory diet — a serverless instance has a few GB shared by every tab; dealer sites are heavy.
       '--disable-site-isolation-trials', '--renderer-process-limit=2', '--disk-cache-size=1', '--media-cache-size=1',
-      '--js-flags=--max-old-space-size=512', '--disable-features=Translate,MediaRouter,OptimizationHints,BackForwardCache,IsolateOrigins,site-per-process',
+      `--js-flags=--max-old-space-size=${pageHeapMb()}`, '--disable-features=Translate,MediaRouter,OptimizationHints,BackForwardCache,IsolateOrigins,site-per-process',
       '--remote-debugging-pipe',
       ...proxyArgs,
       `--user-data-dir=${profile}`,
