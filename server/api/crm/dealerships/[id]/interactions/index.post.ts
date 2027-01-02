@@ -9,6 +9,7 @@ import { INTERACTION_TIME_CATEGORY, addEntry } from '../../../../../utils/crm-ti
  * POST /api/crm/dealerships/:id/interactions — log an interaction.
  * Body: type, occurredAt, contactId, userId, notes, outcome, nextAction, nextActionDate,
  *       completePrevious (bool) — close earlier open next actions,
+ *       completeIds (string[]) — close only these next actions (ignored when completePrevious is on),
  *       moveStage (string) — also move the dealership to this stage (not Won; the client
  *       opens the conversion dialog for that),
  *       minutesSpent / timeCategory / timeDate — also record the time this took (time tracking).

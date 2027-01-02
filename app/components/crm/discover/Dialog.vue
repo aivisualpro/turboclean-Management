@@ -280,7 +280,7 @@ async function importIds(ids: string[]) {
       emit('imported', r.created.length)
       toast.success(`Added ${r.created.length} dealership${r.created.length === 1 ? '' : 's'} to the CRM`, {
         description: `${stageForImport.value}${u ? ` · ${u.name}` : ''}${r.skipped.length ? ` · ${r.skipped.length} skipped` : ''}`,
-        action: r.created.length === 1 ? { label: 'Open', onClick: () => navigateTo(`/crm/dealership/${r.created[0]!.id}`) } : undefined,
+        action: r.created.length === 1 ? { label: 'Open', onClick: () => navigateTo(crmPath(`/crm/dealership/${r.created[0]!.id}`)) } : undefined,
       })
     }
     else if (r.skipped.length) { toast.warning(`Nothing added — ${r.skipped[0]!.reason}`) }
@@ -584,7 +584,7 @@ function exportCsv() {
                     </td>
                     <td class="px-2 whitespace-nowrap" @click.stop>
                       <span v-if="p.status === 'new'" class="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary"><Sparkles class="size-3" /> New</span>
-                      <NuxtLink v-else-if="p.status === 'in_crm' && p.match" :to="`/crm/dealership/${p.match.id}`" target="_blank" :title="`${p.match.reason} — ${p.match.name}${p.match.assignedUserName ? ` · ${p.match.assignedUserName}` : ''}`" class="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300">
+                      <NuxtLink v-else-if="p.status === 'in_crm' && p.match" :to="crmPath(`/crm/dealership/${p.match.id}`)" target="_blank" :title="`${p.match.reason} — ${p.match.name}${p.match.assignedUserName ? ` · ${p.match.assignedUserName}` : ''}`" class="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300">
                         <CheckCircle2 class="size-3" /> {{ p.match.dealershipId || 'In CRM' }}<span class="font-normal opacity-80">· {{ p.match.stage }}</span>
                       </NuxtLink>
                       <span v-else class="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] text-muted-foreground" :title="p.dismissed?.reason"><EyeOff class="size-3" /> Dismissed</span>

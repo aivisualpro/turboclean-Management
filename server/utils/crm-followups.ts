@@ -93,7 +93,7 @@ export interface BoardItem {
  * Build the follow-up board.
  * scope: 'all' | 'mine' | <userId> — mine = I own the dealership OR the next action is mine.
  */
-export async function followUpBoard(db: Db, q: { today?: string, scope?: string, userId?: string | null }) {
+export async function followUpBoard(db: Db, q: { today?: string, scope?: string, userId?: string | null, since?: string }) {
   const today = q.today && DATE_RE.test(q.today) ? q.today : todayUtc()
   const daysSince = (iso: string | null | undefined) => iso ? Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / DAY)) : null
   const daysBetween = (a: string, b: string) => Math.round((new Date(`${a}T12:00:00Z`).getTime() - new Date(`${b}T12:00:00Z`).getTime()) / DAY)
@@ -113,6 +113,9 @@ export async function followUpBoard(db: Db, q: { today?: string, scope?: string,
     ]).toArray(),
     db.collection(CRM_COLLECTIONS.contacts).find({ dealershipId: { $in: ids }, isActive: true }, { projection: { dealershipId: 1, firstName: 1, lastName: 1, jobTitle: 1, role: 1, phone: 1, mobile: 1, email: 1, isPrimary: 1 } }).toArray(),
   ])
+  // Steps finished since the viewer's midnight: the "N done" part of the day.
+  const doneRows = q.since ? await ix.find({ dealershipId: { $in: ids }, voidedAt: null, nextActionDone: true, nextActionDoneAt: { $gte: q.since }, nextAction: { $nin: ['', null] } },
+    { projection: { dealershipId: 1, nextAction: 1, nextActionType: 1, nextActionDoneAt: 1, nextActionDoneBy: 1, user: 1 } }).sort({ nextActionDoneAt: -1 }).limit(200).toArray() : []
   const lastBy = new Map(last.map(l => [l._id as string, l]))
   const contactBy = new Map<string, any>()
   const contactById = new Map<string, any>()
@@ -151,9 +154,16 @@ export async function followUpBoard(db: Db, q: { today?: string, scope?: string,
     toResearch: [] as BoardItem[], toContact: [] as BoardItem[],
     overdueFollowUps: [] as BoardItem[], noRecentActivity: [] as BoardItem[], staleOpportunities: [] as BoardItem[], noNextStep: [] as BoardItem[],
     upcoming: [] as BoardItem[],
+    doneToday: [] as { dealershipId: string, name: string, state: string, interactionId: string, text: string, type: string, at: string }[],
     coverage: { active: 0, covered: 0, queued: 0, parked: 0, uncovered: 0 },
   }
   const weekAhead = addDays(today, 7)
+  const dealershipById = new Map(dealerships.map(d => [d._id.toString(), d]))
+  for (const o of doneRows) {
+    const d = dealershipById.get(o.dealershipId)
+    if (!d || (mineId && o.nextActionDoneBy?.id !== mineId)) continue
+    board.doneToday.push({ dealershipId: o.dealershipId, name: d.name, state: d.state || '', interactionId: o._id.toString(), text: o.nextAction, type: o.nextActionType || 'follow_up', at: o.nextActionDoneAt })
+  }
 
   for (const d of dealerships) {
     const id = d._id.toString()

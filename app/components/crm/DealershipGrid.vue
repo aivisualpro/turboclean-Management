@@ -660,7 +660,7 @@ watch(() => [props.sortKey, props.sortDir], () => { if (editing.value) commit();
               <button v-else-if="edits[g.key]" type="button" class="inline-flex items-center justify-center size-5 rounded text-amber-600 hover:bg-amber-500/10" title="Revert this row" @click="revertRow(g.key)"><RotateCcw class="size-3" /></button>
               <template v-else>
                 <span class="group-hover/row:hidden">{{ r + 1 }}</span>
-                <NuxtLink :to="`/crm/dealership/${g.key}`" target="_blank" class="hidden group-hover/row:inline-flex items-center justify-center size-5 rounded text-primary hover:bg-primary/10" title="Open in a new tab"><ExternalLink class="size-3" /></NuxtLink>
+                <NuxtLink :to="crmPath(`/crm/dealership/${g.key}`)" target="_blank" class="hidden group-hover/row:inline-flex items-center justify-center size-5 rounded text-primary hover:bg-primary/10" title="Open in a new tab"><ExternalLink class="size-3" /></NuxtLink>
               </template>
             </td>
             <td

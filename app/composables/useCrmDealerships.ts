@@ -227,6 +227,8 @@ export interface InteractionInput {
   nextActionTime?: string | null
   /** create only */
   completePrevious?: boolean
+  /** create only: close just these next actions */
+  completeIds?: string[]
   moveStage?: string
   /** required when moveStage is 'Lost' */
   lostReason?: string

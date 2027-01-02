@@ -50,7 +50,7 @@ const lbMetrics = computed(() => CRM_GOAL_METRICS.filter(m => lb.value.some(p =>
         <template v-else>Set a daily goal for emails, calls, walk-ins, meetings and more — every number here then shows goal vs actual.</template>
       </p>
     </div>
-    <Button v-if="canEdit" as-child size="sm" class="h-8 gap-1.5"><NuxtLink to="/crm/goals"><Settings2 class="size-4" /> {{ g?.reason === 'none' ? 'Set goals' : 'Goals' }}</NuxtLink></Button>
+    <Button v-if="canEdit" as-child size="sm" class="h-8 gap-1.5"><NuxtLink :to="crmPath('/crm/goals')"><Settings2 class="size-4" /> {{ g?.reason === 'none' ? 'Set goals' : 'Goals' }}</NuxtLink></Button>
   </section>
 
   <section v-else class="overflow-hidden rounded-xl border bg-card" data-testid="goals-card">
@@ -60,8 +60,8 @@ const lbMetrics = computed(() => CRM_GOAL_METRICS.filter(m => lb.value.some(p =>
       </h2>
       <span class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ring-1" :class="status.chip" data-testid="goals-status">{{ status.label }}</span>
       <span v-if="g.seeded" class="text-[11px] text-muted-foreground">From your team sheet —
-        <NuxtLink to="/crm/goals" class="text-primary hover:underline">review and save</NuxtLink></span>
-      <NuxtLink to="/crm/goals" class="ml-auto inline-flex items-center gap-1 text-xs text-primary hover:underline">{{ canEdit ? 'Edit goals' : 'See goals' }} <ArrowRight class="size-3" /></NuxtLink>
+        <NuxtLink :to="crmPath('/crm/goals')" class="text-primary hover:underline">review and save</NuxtLink></span>
+      <NuxtLink :to="crmPath('/crm/goals')" class="ml-auto inline-flex items-center gap-1 text-xs text-primary hover:underline">{{ canEdit ? 'Edit goals' : 'See goals' }} <ArrowRight class="size-3" /></NuxtLink>
     </header>
 
     <div class="grid grid-cols-1 divide-y lg:grid-cols-3 lg:divide-x lg:divide-y-0">

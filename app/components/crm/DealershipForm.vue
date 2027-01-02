@@ -283,7 +283,7 @@ async function submit(allowDuplicate = false) {
         <p class="font-medium text-amber-900 dark:text-amber-200">This looks like a dealership that's already in the CRM:</p>
         <ul class="space-y-1">
           <li v-for="d in duplicates" :key="d.id" class="flex flex-wrap items-center gap-x-2 text-xs">
-            <NuxtLink :to="`/crm/dealership/${d.id}`" class="font-medium text-primary hover:underline" @click="isOpen = false">{{ d.name }}</NuxtLink>
+            <NuxtLink :to="crmPath(`/crm/dealership/${d.id}`)" class="font-medium text-primary hover:underline" @click="isOpen = false">{{ d.name }}</NuxtLink>
             <span class="text-muted-foreground">{{ d.dealershipId }} · {{ [d.city, d.state].filter(Boolean).join(', ') }} · {{ d.stage }}<span v-if="d.archived"> · archived</span></span>
             <span class="text-amber-700 dark:text-amber-300">{{ d.reasons.join(' · ') }}</span>
           </li>

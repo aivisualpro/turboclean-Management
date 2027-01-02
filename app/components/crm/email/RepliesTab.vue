@@ -86,7 +86,7 @@ async function attach(dealershipId: string) {
               {{ r.contactName || r.fromName || r.fromEmail }} &lt;{{ r.fromEmail }}&gt; · {{ format(new Date(r.receivedAt || r.sentAt), 'MMM d, h:mm a') }} ({{ formatDistanceToNow(new Date(r.receivedAt || r.sentAt), { addSuffix: true }) }})
             </p>
           </div>
-          <NuxtLink v-if="r.dealershipId" :to="`/crm/dealership/${r.dealershipId}?tab=emails`" class="text-xs text-primary hover:underline underline-offset-2 inline-flex items-center gap-1 shrink-0">{{ r.dealershipName }} <ArrowUpRight class="size-3" /></NuxtLink>
+          <NuxtLink v-if="r.dealershipId" :to="crmPath(`/crm/dealership/${r.dealershipId}?tab=emails`)" class="text-xs text-primary hover:underline underline-offset-2 inline-flex items-center gap-1 shrink-0">{{ r.dealershipName }} <ArrowUpRight class="size-3" /></NuxtLink>
           <Button v-else size="sm" variant="outline" class="h-7 gap-1.5 text-xs" @click="openAttach(r)"><Link2 class="size-3.5" /> Attach to dealership</Button>
         </div>
         <p class="mt-2 text-sm whitespace-pre-wrap leading-relaxed">{{ r.snippet || r.bodyText }}</p>

@@ -181,6 +181,16 @@ export async function createInteraction(db: Db, dealership: any, body: any, acto
       { $set: { nextActionDone: true, nextActionDoneAt: now, nextActionDoneBy: doc.createdBy, nextActionDoneVia: id, updatedAt: now } },
     )
   }
+  // Or close only the follow-ups this touch answered (the Today screen and the dealer page name them one by one).
+  else if (Array.isArray(body?.completeIds)) {
+    const ids = body.completeIds.slice(0, 50).map((v: unknown) => str(v, 64)).filter((v: string) => ObjectId.isValid(v) && v !== id).map((v: string) => new ObjectId(v))
+    if (ids.length) {
+      await c.updateMany(
+        { dealershipId, _id: { $in: ids }, nextAction: { $ne: '' }, nextActionDone: false, voidedAt: null },
+        { $set: { nextActionDone: true, nextActionDoneAt: now, nextActionDoneBy: doc.createdBy, nextActionDoneVia: id, updatedAt: now } },
+      )
+    }
+  }
   await db.collection(CRM_COLLECTIONS.dealerships).updateOne({ _id: dealership._id }, { $set: { updatedAt: now } })
   if (source === 'manual') {
     const { attributeOutcome } = await import('./crm-email')

@@ -10,6 +10,8 @@ import { EMAIL_HTML_ONLY_FIELDS, EMAIL_MERGE_FIELDS, EMAIL_TEMPLATE_CATEGORIES }
  * A template = one message idea. Body versions (V1, V2…) and subject lines (S1, S2…) are tracked
  * separately; several can run at once and the composer rotates between them.
  */
+/** Opens this template right away (links from a sent email). */
+const props = defineProps<{ openId?: string | null }>()
 const { templates, loadLibrary, saveTemplate, getExperiments } = useCrmEmail()
 const showArchived = ref(false)
 const versionStats = ref<ExperimentRow[]>([])
@@ -82,6 +84,7 @@ async function patch(body: Record<string, any>, ok?: string) {
   if (!detail.value) return
   try { await saveTemplate(detail.value.id, body); if (ok) toast.success(ok); loadStats() } catch (e: any) { toast.error(e?.data?.statusMessage || 'Could not update') }
 }
+onMounted(() => { const stop = watch([templates, () => props.openId], () => { const t = props.openId && templates.value.find(x => x.id === props.openId); if (t) { nextTick(() => stop()); openDetail(t) } }, { immediate: true }) })
 const saveMeta = () => patch({ ...meta.value }, 'Template updated')
 // Big preview in the detail sheet
 const dpv = useTemplatePreview()
@@ -130,7 +133,7 @@ async function copyHtml(v: EmailTemplateVersion) { try { await navigator.clipboa
     <CrmEmailTemplateStudio v-model:open="showStudio" :template="studioFor" :start-html="studioHtml" :start-subject="studioFor ? activeSubject(studioFor) : ''" :start-name="studioFor?.name || ''" @saved="studioSaved" />
 
     <div v-if="!showStudio" class="flex flex-wrap items-center gap-3">
-      <p class="text-xs text-muted-foreground max-w-2xl">Body versions and subject lines are tracked separately. Run several at once to A/B test — new emails rotate between active ones, fewest sends first.</p>
+      <p class="text-xs text-muted-foreground max-w-2xl">{{ props.openId === undefined ? 'Body versions and subject lines are tracked separately. Run several at once to A/B test — new emails rotate between active ones, fewest sends first.' : 'Press one to see it, change it, or try two versions against each other.' }}</p>
       <label class="ml-auto inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer"><Switch v-model="showArchived" /> Show archived</label>
       <Button size="sm" variant="outline" class="gap-2" @click="openNew"><Plus class="size-4" /> New template</Button>
       <Button size="sm" class="gap-2 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-700 hover:to-emerald-800 text-white shadow-sm shadow-emerald-600/25" @click="openStudio()"><Sparkles class="size-4" /> Design with AI</Button>

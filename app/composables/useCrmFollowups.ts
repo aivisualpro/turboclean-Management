@@ -33,6 +33,8 @@ export interface FollowupBoard {
   staleOpportunities: FollowupBoardItem[]
   noNextStep: FollowupBoardItem[]
   upcoming: FollowupBoardItem[]
+  /** Next steps finished since this person's midnight. */
+  doneToday?: { dealershipId: string, name: string, state: string, interactionId: string, text: string, type: string, at: string }[]
   coverage: { active: number, covered: number, queued: number, parked: number, uncovered: number }
 }
 
@@ -42,7 +44,7 @@ export function useCrmFollowups() {
   const loading = ref(false)
   async function load(scope = 'all') {
     loading.value = true
-    try { board.value = await $fetch<FollowupBoard>('/api/crm/followups', { query: { today: localDay(), scope } }) }
+    try { board.value = await $fetch<FollowupBoard>('/api/crm/followups', { query: { today: localDay(), scope, since: new Date(new Date().setHours(0, 0, 0, 0)).toISOString() } }) }
     finally { loading.value = false }
     return board.value
   }

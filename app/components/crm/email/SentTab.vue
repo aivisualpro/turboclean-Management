@@ -75,7 +75,7 @@ const viewOpen = ref(false)
           </tr>
         </thead>
         <tbody class="divide-y">
-          <tr v-for="e in rows" :key="e.id" class="hover:bg-muted/30 cursor-pointer align-top" @click="navigateTo(`/crm/dealership/${e.dealershipId}?tab=emails`)">
+          <tr v-for="e in rows" :key="e.id" class="hover:bg-muted/30 cursor-pointer align-top" @click="navigateTo(crmPath(`/crm/dealership/${e.dealershipId}?tab=emails`))">
             <td class="px-3 py-2.5 whitespace-nowrap text-xs tabular-nums">{{ format(new Date(e.sentAt), 'MMM d, yyyy') }}<br><span class="text-muted-foreground">{{ format(new Date(e.sentAt), 'h:mm a') }} · {{ e.sentBy?.name }}</span></td>
             <td class="px-3 py-2.5 text-xs"><span class="font-medium text-sm">{{ e.dealershipName }}</span><br><span class="text-muted-foreground">{{ e.contactName || '—' }} · {{ e.toEmail }}</span></td>
             <td class="px-3 py-2.5 max-w-[260px]"><span class="line-clamp-2">{{ e.subject }}</span><button type="button" class="mt-1 inline-flex items-center gap-1 text-[11px] text-primary hover:underline" @click.stop="viewId = e.id; viewOpen = true"><Archive class="size-3" /> View as sent</button></td>

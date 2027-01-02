@@ -79,7 +79,7 @@ async function submit(allowDuplicate = false) {
         </label>
         <div v-if="duplicates.length" class="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-xs space-y-1.5">
           <p class="font-medium text-amber-900 dark:text-amber-200 text-sm">Possible duplicate</p>
-          <p v-for="d in duplicates" :key="d.id"><span class="font-medium">{{ d.name }}</span><span class="text-muted-foreground"> · {{ d.role }}<template v-if="d.email"> · {{ d.email }}</template><template v-if="d.dealershipName"> · at <NuxtLink :to="`/crm/dealership/${d.dealershipId}`" class="text-primary hover:underline">{{ d.dealershipName }}</NuxtLink></template></span> — <span class="text-amber-700 dark:text-amber-300">{{ d.reasons.join(', ') }}</span></p>
+          <p v-for="d in duplicates" :key="d.id"><span class="font-medium">{{ d.name }}</span><span class="text-muted-foreground"> · {{ d.role }}<template v-if="d.email"> · {{ d.email }}</template><template v-if="d.dealershipName"> · at <NuxtLink :to="crmPath(`/crm/dealership/${d.dealershipId}`)" class="text-primary hover:underline">{{ d.dealershipName }}</NuxtLink></template></span> — <span class="text-amber-700 dark:text-amber-300">{{ d.reasons.join(', ') }}</span></p>
           <Button type="button" size="sm" variant="outline" class="h-7 text-xs" :disabled="saving" @click="submit(true)">Different person — save anyway</Button>
         </div>
         <DialogFooter>

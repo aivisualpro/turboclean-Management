@@ -90,6 +90,7 @@ function pin(item: NavLink) {
       <SidebarGroup v-for="group in restGroups" :key="group.heading">
         <SidebarGroupLabel>
           {{ group.heading }}
+          <NuxtLink v-if="group.heading === 'CRM'" to="/crm/new/today" class="new-view-tag" title="Open the new CRM view" aria-label="New CRM view" @click="setOpenMobile(false)">New</NuxtLink>
         </SidebarGroupLabel>
         <LayoutSidebarNavLink v-for="item in group.items" :key="item.link" :item="item" pinnable @pin="pin(item)" />
       </SidebarGroup>
@@ -101,6 +102,7 @@ function pin(item: NavLink) {
       <SidebarGroup v-for="(nav, indexGroup) in filteredNavMenu" :key="indexGroup">
         <SidebarGroupLabel v-if="nav.heading">
           {{ nav.heading }}
+          <NuxtLink v-if="nav.heading === 'CRM'" to="/crm/new/today" class="new-view-tag" title="Open the new CRM view" aria-label="New CRM view" @click="setOpenMobile(false)">New</NuxtLink>
         </SidebarGroupLabel>
         <component :is="resolveNavItemComponent(item)" v-for="(item, index) in nav.items" :key="index" :item="item" />
       </SidebarGroup>
@@ -116,5 +118,10 @@ function pin(item: NavLink) {
 </template>
 
 <style scoped>
-
+.new-view-tag { position: relative; margin-left: 8px; padding: 0 8px; border-radius: 999px; background: #1f5bd8; color: #fff; font-size: 11px; line-height: 18px; font-weight: 600; }
+/* Easier to hit than it looks. */
+.new-view-tag::after { content: ''; position: absolute; inset: -7px -8px; }
+.new-view-tag:hover { background: #1747ad; }
+.new-view-tag:focus-visible { outline: 2px solid #1f5bd8; outline-offset: 2px; }
+[data-collapsible='icon'] .new-view-tag { display: none; }
 </style>

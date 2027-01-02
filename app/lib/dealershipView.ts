@@ -35,7 +35,7 @@ export interface DealershipView {
   conditions: ViewCondition[]
 }
 
-export const QUICK_VIEWS = ['all', 'won', 'stalled', 'followUps', 'neverContacted', 'noNextStep', 'stale', 'unassigned', 'noContacts', 'notAudited'] as const
+export const QUICK_VIEWS = ['all', 'won', 'stalled', 'followUps', 'neverContacted', 'noNextStep', 'stale', 'unassigned', 'noContacts', 'notAudited', 'readyToEmail', 'needsResearch'] as const
 /** Filters with a fixed list of answers: anything else in an address is ignored. */
 export const VIEW_CHOICES = {
   view: QUICK_VIEWS,

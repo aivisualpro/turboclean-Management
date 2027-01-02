@@ -19,7 +19,7 @@ const category = ref('')
 const dealershipId = ref<string | null>(null)
 const note = ref('')
 /** On a dealership page, link to it by default. */
-const pageDealershipId = computed(() => route.path.startsWith('/crm/dealership/') ? String(route.params.id || '') || null : null)
+const pageDealershipId = computed(() => /^\/crm\/(?:new\/)?dealership\//.test(route.path) ? String(route.params.id || '') || null : null)
 watch(open, (o) => {
   if (!o) return
   if (!running.value) { dealershipId.value = pageDealershipId.value; note.value = '' }
@@ -149,7 +149,7 @@ const runningDealership = computed({
         <CrmTimeQuickAdd :dealership-id="pageDealershipId" @saved="open = false" />
       </div>
 
-      <NuxtLink to="/crm/time" class="flex items-center justify-center gap-1 border-t py-2 text-[11px] text-primary hover:bg-muted/40" @click="open = false">Time &amp; ROI report <ArrowUpRight class="size-3" /></NuxtLink>
+      <NuxtLink :to="crmPath('/crm/time')" class="flex items-center justify-center gap-1 border-t py-2 text-[11px] text-primary hover:bg-muted/40" @click="open = false">Time &amp; ROI report <ArrowUpRight class="size-3" /></NuxtLink>
     </PopoverContent>
   </Popover>
 </template>
